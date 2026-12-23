@@ -168,16 +168,14 @@ export type TransferSessionState = {
   inboundFileTransfers: TransferFileProgress[]
   inboxDirectory: string
   lastEvent: string
-  lastTerminalOffer:
-    | {
-        workflowMode: 'p2p_send' | 'p2p_receive'
-        offerId: string
-        status: 'completed' | 'failed'
-        transferId?: string
-        reason?: string
-        at: number
-      }
-    | null
+  lastTerminalOffer: {
+    workflowMode: 'p2p_send' | 'p2p_receive'
+    offerId: string
+    status: 'completed' | 'failed'
+    transferId?: string
+    reason?: string
+    at: number
+  } | null
 }
 
 export type WorkflowMode = 'local' | 'p2p_send' | 'p2p_receive'
@@ -203,7 +201,8 @@ export interface StudyMetricsRecord {
   errorCount: number
   confidenceScore?: number
   adequacyForTask?: 'adequate' | 'inadequate'
-  outcome?: 'completed_reviewed' | 'completed_not_reviewed' | 'transfer_failed' | 'partial_reviewed' | 'failed_before_review'
+  outcome?:
+    'completed_reviewed' | 'completed_not_reviewed' | 'transfer_failed' | 'partial_reviewed' | 'failed_before_review'
   failureType?: 'transfer' | 'decode' | 'scan' | 'accept' | 'connect'
 }
 
@@ -286,7 +285,6 @@ export type EvaluationExportReadiness = {
   hasSessionBegun: boolean
   finalizedStudyCount: number
   hasActiveP2PSendAccumulator: boolean
-  hasActiveStudyAccumulator: boolean
 }
 
 export type EvaluationExportResult =

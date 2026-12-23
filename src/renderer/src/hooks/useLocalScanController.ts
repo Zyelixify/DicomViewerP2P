@@ -1,14 +1,12 @@
+import { useCallback, type Dispatch } from 'react'
 import type { EvaluationEventPayload, SeriesMetadata } from '../../../shared/types'
-import type { AppScreen, StudyContextByWorkflow, StudyTelemetryContext, WorkflowPhase } from '../types/ui'
+import type { WorkflowAction } from '../state/workflowReducer'
+import type { StudyTelemetry } from './useStudyTelemetry'
 import { devLogger } from '../utils/logger'
 import { toErrorMessage } from '../utils/viewerUtils'
 
 type UseLocalScanControllerParams = {
-  setScreen: (screen: AppScreen) => void
-  setError: (value: string | null) => void
-  setIsLoading: (value: boolean) => void
-  setWorkflowPhase: (phase: WorkflowPhase) => void
-  setWorkflowMessage: (message: string) => void
+  dispatchWorkflow: Dispatch<WorkflowAction>
   setViewerStatus: (message: string) => void
   setLastLoadMetrics: (value: { firstImageMs: number; fullStackMs: number; instanceCount: number } | null) => void
   setConfidenceFeedback: (value: 'adequate' | 'inadequate' | null) => void
@@ -16,29 +14,16 @@ type UseLocalScanControllerParams = {
   setReceivedScanResult: (value: Awaited<ReturnType<typeof window.appApi.scanTransferInbox>>) => void
   setActiveSeriesUID: (value: string | null) => void
   setPendingSeriesToOpen: (value: SeriesMetadata | null) => void
-  setCurrentImageIndex: (value: number) => void
-  setCurrentStackSize: (value: number) => void
-  setCurrentVoiRange: (value: { lower: number; upper: number } | null) => void
-  setViewportAspectRatio: (value: number | null) => void
+  resetViewport: () => void
   resetSeriesThumbnails: () => void
   imageIdMapRef: React.MutableRefObject<Map<string, string>>
-  loadedImageIdsRef: React.MutableRefObject<string[]>
   openReceivedStudies: () => Promise<Awaited<ReturnType<typeof window.appApi.scanTransferInbox>> | null>
   logEvaluationEvent: (payload: EvaluationEventPayload) => void
-  currentScanWorkflowMode: 'local' | 'p2p_receive'
-  studyContexts: StudyContextByWorkflow
-  setCurrentScanWorkflowMode: (workflowMode: 'local' | 'p2p_receive') => void
-  setStudyContexts: (value: StudyContextByWorkflow | ((previous: StudyContextByWorkflow) => StudyContextByWorkflow)) => void
-  setSelectedStudyTelemetry: (value: StudyTelemetryContext | null) => void
-  setSeriesSelectedAt: (value: number | null) => void
+  studyTelemetry: StudyTelemetry
 }
 
 export function useLocalScanController({
-  setScreen,
-  setError,
-  setIsLoading,
-  setWorkflowPhase,
-  setWorkflowMessage,
+  dispatchWorkflow,
   setViewerStatus,
   setLastLoadMetrics,
   setConfidenceFeedback,
@@ -46,38 +31,22 @@ export function useLocalScanController({
   setReceivedScanResult,
   setActiveSeriesUID,
   setPendingSeriesToOpen,
-  setCurrentImageIndex,
-  setCurrentStackSize,
-  setCurrentVoiRange,
-  setViewportAspectRatio,
+  resetViewport,
   resetSeriesThumbnails,
   imageIdMapRef,
-  loadedImageIdsRef,
   openReceivedStudies,
   logEvaluationEvent,
-  currentScanWorkflowMode,
-  studyContexts,
-  setCurrentScanWorkflowMode,
-  setStudyContexts,
-  setSelectedStudyTelemetry,
-  setSeriesSelectedAt
+  studyTelemetry
 }: UseLocalScanControllerParams) {
   const resetViewerTransientState = () => {
     setActiveSeriesUID(null)
     setPendingSeriesToOpen(null)
     imageIdMapRef.current.clear()
-    loadedImageIdsRef.current = []
-    setCurrentImageIndex(0)
-    setCurrentStackSize(0)
-    setCurrentVoiRange(null)
-    setViewportAspectRatio(null)
+    resetViewport()
   }
 
   const handlePickFolder = async () => {
-    setError(null)
-    setIsLoading(true)
-    setWorkflowPhase('scanning')
-    setWorkflowMessage('Scanning folder and indexing studies…')
+    dispatchWorkflow({ type: 'scan-started' })
     setViewerStatus('Scanning folder…')
     setLastLoadMetrics(null)
     setConfidenceFeedback(null)
@@ -87,26 +56,16 @@ export function useLocalScanController({
       const result = await window.appApi.pickAndScanFolder()
       setLocalScanResult(result)
       resetViewerTransientState()
-      setSelectedStudyTelemetry(null)
-      setStudyContexts({
-        local: null,
-        p2p_receive: null
-      })
-      setCurrentScanWorkflowMode('local')
+      studyTelemetry.resetForLocalScan()
       setViewerStatus(result ? 'Scan complete' : 'Scan canceled')
-      setWorkflowPhase(result ? 'series-ready' : 'idle')
-      setWorkflowMessage(result ? 'Studies are ready. Select a series to open.' : 'Scan canceled')
-      setScreen(result ? 'series' : 'pick')
+      dispatchWorkflow(result ? { type: 'scan-succeeded' } : { type: 'scan-canceled' })
 
       if (result) {
         const localStudyId = result.studyId
         if (!localStudyId) {
           throw new Error('Main process did not provide local studyId')
         }
-        setStudyContexts({
-          local: { workflowMode: 'local', studyId: localStudyId },
-          p2p_receive: null
-        })
+        studyTelemetry.beginLocalStudy(localStudyId)
 
         logEvaluationEvent({
           eventType: 'scan_completed',
@@ -120,10 +79,11 @@ export function useLocalScanController({
       }
     } catch (scanError) {
       devLogger.warn('[useLocalScanController] Folder scan failed', scanError)
-      setError(toErrorMessage(scanError, 'Could not scan the folder. Please try again.'))
+      dispatchWorkflow({
+        type: 'scan-failed',
+        error: toErrorMessage(scanError, 'Could not scan the folder. Please try again.')
+      })
       setViewerStatus('Scan failed')
-      setWorkflowPhase('error')
-      setWorkflowMessage('Scan failed. Verify folder access, then try again.')
       logEvaluationEvent({
         eventType: 'scan_error',
         workflowMode: 'local',
@@ -131,32 +91,22 @@ export function useLocalScanController({
         details: { message: toErrorMessage(scanError, 'Scan failed') }
       })
     } finally {
-      setIsLoading(false)
+      dispatchWorkflow({ type: 'loading-finished' })
     }
   }
 
   const openSeriesInViewer = (series: SeriesMetadata) => {
-    const studyTelemetry =
-      currentScanWorkflowMode === 'p2p_receive' && studyContexts.p2p_receive
-        ? studyContexts.p2p_receive
-        : currentScanWorkflowMode === 'local' && studyContexts.local
-          ? studyContexts.local
-          : null
+    const reviewedStudy = studyTelemetry.selectStudyForReview()
 
-    setError(null)
-    setSeriesSelectedAt(performance.now())
-    setSelectedStudyTelemetry(studyTelemetry)
     setConfidenceFeedback(null)
-    setWorkflowPhase('loading-series')
-    setWorkflowMessage('Opening selected series…')
     setPendingSeriesToOpen(series)
-    setScreen('viewer')
+    dispatchWorkflow({ type: 'series-opening' })
 
-    if (studyTelemetry?.studyId) {
+    if (reviewedStudy?.studyId) {
       logEvaluationEvent({
         eventType: 'study_selected',
-        workflowMode: studyTelemetry.workflowMode,
-        studyId: studyTelemetry.studyId,
+        workflowMode: reviewedStudy.workflowMode,
+        studyId: reviewedStudy.studyId,
         seriesCount: 1,
         instanceCount: series.instances.length,
         details: {
@@ -170,7 +120,8 @@ export function useLocalScanController({
     }
   }
 
-  const scanReceivedStudies = async () => {
+  // Stable identity: App depends on it from the terminal-offer effect.
+  const scanReceivedStudies = useCallback(async () => {
     const result = await openReceivedStudies()
     if (!result) {
       return null
@@ -178,11 +129,10 @@ export function useLocalScanController({
 
     setReceivedScanResult(result)
     return result
-  }
+  }, [openReceivedStudies, setReceivedScanResult])
 
   const handleOpenReceivedStudies = async () => {
-    setError(null)
-    setIsLoading(true)
+    dispatchWorkflow({ type: 'loading-started' })
 
     try {
       const result = await scanReceivedStudies()
@@ -191,26 +141,25 @@ export function useLocalScanController({
       }
 
       resetViewerTransientState()
-      setSelectedStudyTelemetry(null)
-      setCurrentScanWorkflowMode('p2p_receive')
-      setStudyContexts((previous) => ({
-        ...previous,
-        local: null
-      }))
-      setWorkflowPhase('series-ready')
-      setWorkflowMessage('Received studies are ready. Select a series to open.')
-      setScreen('series')
+      studyTelemetry.enterReceivedMode()
+      dispatchWorkflow({
+        type: 'series-ready',
+        message: 'Received studies are ready. Select a series to open.',
+        showSeriesScreen: true
+      })
       return result
     } finally {
-      setIsLoading(false)
+      dispatchWorkflow({ type: 'loading-finished' })
     }
   }
 
   const goToSeriesScreen = () => {
-    setError(null)
-    setWorkflowPhase('series-ready')
-    setWorkflowMessage('Studies are ready. Select a series to open.')
-    setScreen('series')
+    dispatchWorkflow({ type: 'errors-cleared' })
+    dispatchWorkflow({
+      type: 'series-ready',
+      message: 'Studies are ready. Select a series to open.',
+      showSeriesScreen: true
+    })
     setPendingSeriesToOpen(null)
   }
 

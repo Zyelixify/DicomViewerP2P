@@ -1,10 +1,20 @@
 import type {
+  ReceiveProgressStatus,
   ScanResult,
+  SeriesManifestSummary,
   SeriesMetadata,
+  StudyManifestSummary,
   TransferFileDescriptor,
   TransferFileProgress,
   TransferSessionState
 } from '../../../shared/types'
+
+export const RECEIVE_PROGRESS_LABEL: Record<ReceiveProgressStatus, string> = {
+  receiving: 'Receiving',
+  complete: 'Complete',
+  partial: 'Partial',
+  failed: 'Failed'
+}
 
 export type ProgressiveReceiveSeriesEntry = {
   studyInstanceUID: string
@@ -44,16 +54,16 @@ function normalizeForSort(value?: string) {
   return (value ?? '').trim().toLowerCase()
 }
 
-function compareTransferFileProgress(a: TransferFileProgress, b: TransferFileProgress) {
-  const statusOrder = new Map([
-    ['complete', 0],
-    ['receiving', 1],
-    ['retrying', 2],
-    ['error', 3]
-  ])
+const TRANSFER_STATUS_SORT_ORDER = new Map<TransferFileProgress['status'], number>([
+  ['complete', 0],
+  ['receiving', 1],
+  ['retrying', 2],
+  ['error', 3]
+])
 
-  const aOrder = statusOrder.get(a.status) ?? 99
-  const bOrder = statusOrder.get(b.status) ?? 99
+function compareTransferFileProgress(a: TransferFileProgress, b: TransferFileProgress) {
+  const aOrder = TRANSFER_STATUS_SORT_ORDER.get(a.status) ?? 99
+  const bOrder = TRANSFER_STATUS_SORT_ORDER.get(b.status) ?? 99
   if (aOrder !== bOrder) {
     return aOrder - bOrder
   }
@@ -190,6 +200,121 @@ function buildProgressByOfferId(transferState: TransferSessionState | null) {
   return progressByOfferId
 }
 
+// What the series browser shows for the offer being received; falls back to the
+// receive-mode message once there is no offer in flight.
+export function buildReceivedBrowserStatus(
+  activeOffer: ProgressiveReceiveOfferSummary | null,
+  receiveStatusMessage: string
+): string {
+  if (activeOffer?.hasErrors) {
+    return activeOffer.hasOpenableSeries ? 'Partial study available' : 'Transfer finished with errors'
+  }
+
+  if (activeOffer && !activeOffer.isComplete) {
+    return 'Transfer in progress'
+  }
+
+  return receiveStatusMessage
+}
+
+function resolveReceiveProgressStatus(counts: {
+  expectedInstanceCount: number
+  availableInstanceCount: number
+  failedInstanceCount: number
+  activeInstanceCount: number
+}): ReceiveProgressStatus | undefined {
+  const { expectedInstanceCount, availableInstanceCount, failedInstanceCount, activeInstanceCount } = counts
+
+  if (expectedInstanceCount <= 0) {
+    return undefined
+  }
+
+  // Nothing is still in flight, so the counts below are final.
+  const isSettled = activeInstanceCount === 0
+
+  if (availableInstanceCount >= expectedInstanceCount && failedInstanceCount === 0 && isSettled) {
+    return 'complete'
+  }
+
+  if (!isSettled || failedInstanceCount === 0) {
+    return 'receiving'
+  }
+
+  return availableInstanceCount > 0 ? 'partial' : 'failed'
+}
+
+type SeriesProgress = {
+  entry: ProgressiveReceiveSeriesEntry
+  expectedInstanceCount: number
+  availableInstanceCount: number
+  failedInstanceCount: number
+  activeInstanceCount: number
+  transientInstanceCount: number
+}
+
+// Merges what the sender declared for one series with what has actually landed on
+// disk, so a partially received series is still openable.
+function buildSeriesProgress(input: {
+  offerId: string
+  study: StudyManifestSummary
+  summarySeries: SeriesManifestSummary
+  descriptors: TransferFileDescriptor[]
+  existingEntry: ProgressiveReceiveSeriesEntry | undefined
+  progressByFileId: Map<string, TransferFileProgress>
+}): SeriesProgress {
+  const { offerId, study, summarySeries, descriptors, existingEntry, progressByFileId } = input
+  const scannedInstances = existingEntry?.series.instances ?? []
+
+  const { availableInstances, transientInstanceCount } =
+    descriptors.length > 0
+      ? buildAvailableInstances(descriptors, scannedInstances, progressByFileId)
+      : { availableInstances: scannedInstances, transientInstanceCount: 0 }
+
+  const availableInstanceCount = availableInstances.length
+  const expectedInstanceCount =
+    summarySeries.instanceCount > 0
+      ? summarySeries.instanceCount
+      : Math.max(availableInstanceCount, descriptors.length, scannedInstances.length)
+
+  let failedInstanceCount = 0
+  let activeInstanceCount = 0
+  for (const descriptor of descriptors) {
+    const status = progressByFileId.get(descriptor.fileId)?.status
+    if (status === 'error') {
+      failedInstanceCount += 1
+    } else if (status === 'receiving' || status === 'retrying') {
+      activeInstanceCount += 1
+    }
+  }
+
+  return {
+    entry: {
+      studyInstanceUID: study.studyInstanceUID,
+      patientName: existingEntry?.patientName || study.patientName,
+      series: {
+        seriesInstanceUID: summarySeries.seriesInstanceUID,
+        modality: existingEntry?.series.modality || summarySeries.modality,
+        seriesDescription: existingEntry?.series.seriesDescription || summarySeries.seriesDescription,
+        instances: availableInstances,
+        expectedInstanceCount,
+        availableInstanceCount,
+        receiveProgressStatus: resolveReceiveProgressStatus({
+          expectedInstanceCount,
+          availableInstanceCount,
+          failedInstanceCount,
+          activeInstanceCount
+        }),
+        receiveOfferId: offerId
+      }
+    },
+    expectedInstanceCount,
+    availableInstanceCount,
+    failedInstanceCount,
+    activeInstanceCount,
+    transientInstanceCount
+  }
+}
+
 export function buildProgressiveReceiveViewModel(
   receivedScanResult: ScanResult | null,
   transferState: TransferSessionState | null
@@ -221,66 +346,24 @@ export function buildProgressiveReceiveViewModel(
 
         const seriesKey = createSeriesKey(study.studyInstanceUID, summarySeries.seriesInstanceUID)
         const existingEntry = seriesEntriesByKey.get(seriesKey)
-        const scannedInstances = existingEntry?.entry.series.instances ?? []
-        const { availableInstances, transientInstanceCount } =
-          descriptors.length > 0
-            ? buildAvailableInstances(descriptors, scannedInstances, progressByFileId)
-            : { availableInstances: scannedInstances, transientInstanceCount: 0 }
-        const expectedInstanceCount =
-          summarySeries.instanceCount > 0
-            ? summarySeries.instanceCount
-            : Math.max(availableInstances.length, descriptors.length, scannedInstances.length)
-        const availableInstanceCount = availableInstances.length
-        const failedInstanceCount = descriptors.filter((descriptor) => progressByFileId.get(descriptor.fileId)?.status === 'error').length
-        const activeInstanceCount = descriptors.filter((descriptor) => {
-          const status = progressByFileId.get(descriptor.fileId)?.status
-          return status === 'receiving' || status === 'retrying'
-        }).length
-        const isTerminalPartial =
-          availableInstanceCount > 0 &&
-          availableInstanceCount < expectedInstanceCount &&
-          failedInstanceCount > 0 &&
-          activeInstanceCount === 0
-        const receiveProgressStatus =
-          expectedInstanceCount > 0
-            ? availableInstanceCount >= expectedInstanceCount && failedInstanceCount === 0 && activeInstanceCount === 0
-              ? 'complete'
-              : isTerminalPartial
-                ? 'partial'
-                : failedInstanceCount > 0 && activeInstanceCount === 0 && availableInstanceCount === 0
-                  ? 'failed'
-                  : 'receiving'
-            : undefined
+        const progress = buildSeriesProgress({
+          offerId: manifest.offerId,
+          study,
+          summarySeries,
+          descriptors,
+          existingEntry: existingEntry?.entry,
+          progressByFileId
+        })
 
-        offerAvailableCount += availableInstanceCount
-        offerHasErrors = offerHasErrors || failedInstanceCount > 0
-        offerHasOpenableSeries = offerHasOpenableSeries || availableInstanceCount > 0
-        offerIsComplete =
-          offerIsComplete &&
-          expectedInstanceCount > 0 &&
-          availableInstanceCount >= expectedInstanceCount &&
-          failedInstanceCount === 0 &&
-          activeInstanceCount === 0
-        extraAvailableInstanceCount += transientInstanceCount
-        remainingExpectedInstanceCount += Math.max(0, expectedInstanceCount - availableInstanceCount)
-
-        const nextEntry: ProgressiveReceiveSeriesEntry = {
-          studyInstanceUID: study.studyInstanceUID,
-          patientName: existingEntry?.entry.patientName || study.patientName,
-          series: {
-            seriesInstanceUID: summarySeries.seriesInstanceUID,
-            modality: existingEntry?.entry.series.modality || summarySeries.modality,
-            seriesDescription: existingEntry?.entry.series.seriesDescription || summarySeries.seriesDescription,
-            instances: availableInstances,
-            expectedInstanceCount,
-            availableInstanceCount,
-            receiveProgressStatus,
-            receiveOfferId: manifest.offerId
-          }
-        }
+        offerAvailableCount += progress.availableInstanceCount
+        offerHasErrors = offerHasErrors || progress.failedInstanceCount > 0
+        offerHasOpenableSeries = offerHasOpenableSeries || progress.availableInstanceCount > 0
+        offerIsComplete = offerIsComplete && progress.entry.series.receiveProgressStatus === 'complete'
+        extraAvailableInstanceCount += progress.transientInstanceCount
+        remainingExpectedInstanceCount += Math.max(0, progress.expectedInstanceCount - progress.availableInstanceCount)
 
         seriesEntriesByKey.set(seriesKey, {
-          entry: nextEntry,
+          entry: progress.entry,
           order: existingEntry?.order ?? nextOrder
         })
 
@@ -298,16 +381,12 @@ export function buildProgressiveReceiveViewModel(
       availableInstanceCount: offerAvailableCount,
       hasOpenableSeries: offerHasOpenableSeries,
       isComplete:
-        manifest.payload.instanceCount > 0 &&
-        offerAvailableCount >= manifest.payload.instanceCount &&
-        offerIsComplete,
+        manifest.payload.instanceCount > 0 && offerAvailableCount >= manifest.payload.instanceCount && offerIsComplete,
       hasErrors: offerHasErrors
     })
   }
 
-  const seriesEntries = [...seriesEntriesByKey.values()]
-    .sort((a, b) => a.order - b.order)
-    .map((value) => value.entry)
+  const seriesEntries = [...seriesEntriesByKey.values()].sort((a, b) => a.order - b.order).map((value) => value.entry)
 
   return {
     rootFolder: stableScanResult.rootFolder,

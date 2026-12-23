@@ -1,4 +1,14 @@
-import type { ScanResult, SeriesMetadata, StudyOfferPayload } from '../../../shared/types'
+import type { ScanResult, SeriesMetadata, StudyOfferPayload, TransferSessionState } from '../../../shared/types'
+
+export type OutboundTransferProgress = {
+  sentBytes: number
+  totalBytes: number
+  sentFiles: number
+  totalFiles: number
+  percent: number
+  hasError: boolean
+  isComplete: boolean
+}
 
 export type SeriesEntry = {
   studyInstanceUID: string
@@ -36,7 +46,10 @@ function orderStudySeriesForTransfer(study: ScanResult['studies'][number]) {
     return []
   }
 
-  return [prioritySeries, ...study.series.filter((series) => series.seriesInstanceUID !== prioritySeries.seriesInstanceUID)]
+  return [
+    prioritySeries,
+    ...study.series.filter((series) => series.seriesInstanceUID !== prioritySeries.seriesInstanceUID)
+  ]
 }
 
 export function buildSeriesEntries(scanResult: ScanResult | null): SeriesEntry[] {
@@ -138,6 +151,45 @@ export function buildSelectedStudyOfferPayload(
   return buildStudyOfferPayload(scanResult.rootFolder, selectedStudies)
 }
 
+// Progress for the offer currently being sent; files from earlier offers still
+// present in the session state are ignored.
+export function buildOutboundTransferProgress(
+  transferState: TransferSessionState | null
+): OutboundTransferProgress | null {
+  if (!transferState || transferState.outboundFileTransfers.length === 0) {
+    return null
+  }
+
+  const activeOfferId = transferState.activeOutboundOfferId ?? transferState.outboundFileTransfers[0]?.offerId
+  if (!activeOfferId) {
+    return null
+  }
+
+  const transfersForOffer = transferState.outboundFileTransfers.filter((item) => item.offerId === activeOfferId)
+  if (transfersForOffer.length === 0) {
+    return null
+  }
+
+  const totalBytes = transfersForOffer.reduce((total, item) => total + item.totalBytes, 0)
+  const sentBytes = transfersForOffer.reduce(
+    (total, item) => total + (item.status === 'complete' ? item.totalBytes : item.sentBytes),
+    0
+  )
+  const totalFiles = transfersForOffer.length
+  const sentFiles = transfersForOffer.filter((item) => item.status === 'complete').length
+  const hasError = transfersForOffer.some((item) => item.status === 'error')
+
+  return {
+    sentBytes: Math.min(sentBytes, totalBytes),
+    totalBytes,
+    sentFiles,
+    totalFiles,
+    percent: totalBytes > 0 ? Math.min(100, Math.round((sentBytes / totalBytes) * 100)) : 0,
+    hasError,
+    isComplete: totalFiles > 0 && sentFiles >= totalFiles && !hasError
+  }
+}
+
 export function getActiveReceivedSeriesEntry(
   seriesEntries: SeriesEntry[],
   activeSeriesUID: string | null,
@@ -146,8 +198,6 @@ export function getActiveReceivedSeriesEntry(
   const matchingEntries = seriesEntries.filter((entry) => entry.series.seriesInstanceUID === activeSeriesUID)
 
   return (
-    matchingEntries.find((entry) => entry.series.receiveOfferId === activeReceiveOfferId) ??
-    matchingEntries[0] ??
-    null
+    matchingEntries.find((entry) => entry.series.receiveOfferId === activeReceiveOfferId) ?? matchingEntries[0] ?? null
   )
 }

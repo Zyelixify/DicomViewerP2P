@@ -65,7 +65,9 @@ button {
   padding: 0.58rem 0.92rem;
   cursor: pointer;
   font: inherit;
-  transition: background 0.16s ease, transform 0.16s ease;
+  transition:
+    background 0.16s ease,
+    transform 0.16s ease;
 }
 
 button:hover:not(:disabled) {
@@ -135,7 +137,6 @@ a:focus-visible {
   border-color: rgba(255, 133, 133, 0.45);
 }
 
-
 .discovery-modal-overlay {
   position: fixed;
   inset: 0;
@@ -197,7 +198,10 @@ a:focus-visible {
   font-weight: 600;
   letter-spacing: 0.01em;
   background: transparent;
-  transition: background 0.16s ease, border-color 0.16s ease, color 0.16s ease;
+  transition:
+    background 0.16s ease,
+    border-color 0.16s ease,
+    color 0.16s ease;
 }
 
 .discovery-stepper span.is-active {
@@ -350,7 +354,6 @@ a:focus-visible {
   color: #9fb0cf;
   font-size: 0.85rem;
 }
-
 
 .pick-screen,
 .series-screen {

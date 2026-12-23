@@ -35,6 +35,40 @@ export function useViewerViewportController({
     active: false
   })
 
+  // The displayed-image fields always change together, so callers update them in
+  // one go instead of juggling four setters.
+  const applyDisplayedImage = (update: {
+    imageIds?: string[]
+    imageIndex?: number
+    stackSize?: number
+    voiRange?: { lower: number; upper: number } | null
+    aspectRatio?: number | null
+  }) => {
+    if (update.imageIds) {
+      loadedImageIdsRef.current = update.imageIds
+    }
+
+    if (typeof update.imageIndex === 'number') {
+      setCurrentImageIndex(update.imageIndex)
+    }
+
+    if (typeof update.stackSize === 'number') {
+      setCurrentStackSize(update.stackSize)
+    }
+
+    if (update.voiRange !== undefined) {
+      setCurrentVoiRange(update.voiRange)
+    }
+
+    if (update.aspectRatio !== undefined) {
+      setViewportAspectRatio(update.aspectRatio)
+    }
+  }
+
+  const resetViewport = () => {
+    applyDisplayedImage({ imageIds: [], imageIndex: 0, stackSize: 0, voiRange: null, aspectRatio: null })
+  }
+
   const setViewportIndex = async (nextIndex: number) => {
     const viewport = renderingEngineRef.current?.getViewport(viewportId) as Types.IStackViewport | undefined
     if (!viewport || currentStackSize <= 0) {
@@ -62,9 +96,7 @@ export function useViewerViewportController({
     }
 
     const nextIndex =
-      direction === 'prev'
-        ? Math.max(0, currentImageIndex - 1)
-        : Math.min(currentStackSize - 1, currentImageIndex + 1)
+      direction === 'prev' ? Math.max(0, currentImageIndex - 1) : Math.min(currentStackSize - 1, currentImageIndex + 1)
 
     if (nextIndex === currentImageIndex) {
       return
@@ -158,10 +190,8 @@ export function useViewerViewportController({
     viewportAspectRatio,
     isWindowLevelDragging,
     loadedImageIdsRef,
-    setCurrentImageIndex,
-    setCurrentStackSize,
-    setCurrentVoiRange,
-    setViewportAspectRatio,
+    applyDisplayedImage,
+    resetViewport,
     setViewportIndex,
     navigateStack,
     handleViewportPointerDown,

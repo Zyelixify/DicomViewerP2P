@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { TRANSFER_STATE_UPDATED_EVENT } from '../../../shared/ipc'
 import type {
   DiscoveredPeer,
@@ -9,6 +9,11 @@ import type {
 } from '../../../shared/types'
 import { devLogger } from '../utils/logger'
 import { toErrorMessage } from '../utils/viewerUtils'
+
+const PEER_POLL_INTERVAL_MS = 2000
+const TRANSFER_FALLBACK_POLL_INTERVAL_MS = 5000
+// The main process pushes transfer state; polling only covers a missed push.
+const TRANSFER_STATE_STALE_AFTER_MS = 30000
 
 type UsePeerTransferControllerParams = {
   currentScanOfferPayload: StudyOfferPayload | null
@@ -21,13 +26,11 @@ type UsePeerTransferControllerParams = {
 function hasLiveTransferActivity(transferState: TransferSessionState | null) {
   return Boolean(
     transferState &&
-      (
-        transferState.activeOutboundOfferId ||
-        transferState.inboundStudyOffers.length > 0 ||
-        [...transferState.inboundFileTransfers, ...transferState.outboundFileTransfers].some(
-          (transfer) => transfer.status !== 'complete' && transfer.status !== 'error'
-        )
-      )
+    (transferState.activeOutboundOfferId ||
+      transferState.inboundStudyOffers.length > 0 ||
+      [...transferState.inboundFileTransfers, ...transferState.outboundFileTransfers].some(
+        (transfer) => transfer.status !== 'complete' && transfer.status !== 'error'
+      ))
   )
 }
 
@@ -40,7 +43,9 @@ export function usePeerTransferController({
 }: UsePeerTransferControllerParams) {
   const transferStateLastUpdatedAtRef = useRef(Date.now())
 
-  const [peerState, setPeerState] = useState<Awaited<ReturnType<typeof window.appApi.getPeerDiscoveryState>> | null>(null)
+  const [peerState, setPeerState] = useState<Awaited<ReturnType<typeof window.appApi.getPeerDiscoveryState>> | null>(
+    null
+  )
   const [transferState, setTransferState] = useState<TransferSessionState | null>(null)
   const [isPeerActionBusy, setIsPeerActionBusy] = useState(false)
   const [peerError, setPeerError] = useState<string | null>(null)
@@ -93,10 +98,10 @@ export function usePeerTransferController({
         .catch((error) => {
           devLogger.debug('[usePeerTransferController] Failed polling peer discovery state', error)
         })
-    }, 2000)
+    }, PEER_POLL_INTERVAL_MS)
 
     const transferFallbackInterval = window.setInterval(() => {
-      if (Date.now() - transferStateLastUpdatedAtRef.current < 30000) {
+      if (Date.now() - transferStateLastUpdatedAtRef.current < TRANSFER_STATE_STALE_AFTER_MS) {
         return
       }
 
@@ -110,7 +115,7 @@ export function usePeerTransferController({
         .catch((error) => {
           devLogger.debug('[usePeerTransferController] Failed polling transfer state', error)
         })
-    }, 5000)
+    }, TRANSFER_FALLBACK_POLL_INTERVAL_MS)
 
     return () => {
       cancelled = true
@@ -147,7 +152,8 @@ export function usePeerTransferController({
     }
   }
 
-  const stopSendDiscovery = async () => {
+  // Stable identity: callers depend on it from effects.
+  const stopSendDiscovery = useCallback(async () => {
     try {
       const nextState = await window.appApi.getPeerDiscoveryState()
       const resolvedPeerState = nextState.isRunning ? await window.appApi.stopPeerDiscovery() : nextState
@@ -155,7 +161,7 @@ export function usePeerTransferController({
     } catch (error) {
       devLogger.debug('[usePeerTransferController] Failed stopping send discovery', error)
     }
-  }
+  }, [])
 
   const startReceiveMode = async () => {
     setPeerError(null)
@@ -171,9 +177,12 @@ export function usePeerTransferController({
       setPeerState(nextPeerState)
     } catch (startError) {
       if (transferServerStarted) {
-        await window.appApi.stopTransferServer().then(applyTransferState).catch((error) => {
-          devLogger.debug('[usePeerTransferController] Failed rolling back transfer server start', error)
-        })
+        await window.appApi
+          .stopTransferServer()
+          .then(applyTransferState)
+          .catch((error) => {
+            devLogger.debug('[usePeerTransferController] Failed rolling back transfer server start', error)
+          })
       }
 
       setPeerError(toErrorMessage(startError, 'Could not enter receive mode'))
@@ -228,10 +237,7 @@ export function usePeerTransferController({
     }
   }
 
-  const sendStudyToPeer = async (
-    peer: DiscoveredPeer,
-    providedOfferPayload?: StudyOfferPayload
-  ) => {
+  const sendStudyToPeer = async (peer: DiscoveredPeer, providedOfferPayload?: StudyOfferPayload) => {
     setPeerError(null)
     setIsPeerActionBusy(true)
 
@@ -275,7 +281,6 @@ export function usePeerTransferController({
             'This can be caused by firewall/network blocking or the receiver no longer listening.'
         )
       }
-
     } catch (sendError) {
       devLogger.warn(`[usePeerTransferController] Failed sending study offer to ${peer.peerId}`, sendError)
       setPeerError(toErrorMessage(sendError, 'Could not send studies to the selected device'))
@@ -307,7 +312,7 @@ export function usePeerTransferController({
     }
   }
 
-  const openReceivedStudies = async (): Promise<ScanResult | null> => {
+  const openReceivedStudies = useCallback(async (): Promise<ScanResult | null> => {
     setPeerError(null)
 
     try {
@@ -317,7 +322,7 @@ export function usePeerTransferController({
       setPeerError(toErrorMessage(scanError, 'Could not scan the received transfer inbox'))
       return null
     }
-  }
+  }, [])
 
   return {
     peerState,

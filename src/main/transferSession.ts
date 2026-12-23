@@ -25,9 +25,10 @@ const MAX_INBOUND_TRACKED_TRANSFERS = 30000
 const SOCKET_HIGH_WATERMARK_BYTES = 1024 * 1024
 const TRANSFER_STATE_NOTIFY_THROTTLE_MS = 250
 const MAX_PORT_BIND_ATTEMPTS = 24
+const MAX_INBOUND_TRANSFER_RETRIES = 3
 const FINALIZED_FILE_READINESS_BYTES = 220
 
-type ResolvedOutboundTransferFileInput = {
+export type ResolvedOutboundTransferFileInput = {
   fileId: string
   fileName: string
   sizeBytes: number
@@ -106,10 +107,20 @@ let inboxDirectory = path.join(process.cwd(), 'transfer-inbox')
 let transferStateListener: ((state: TransferSessionState) => void) | null = null
 let transferChunkMetricsListener: ((input: { offerId: string; byteLength: number }) => void) | null = null
 let transferOfferCompletedListener:
-  | ((input: { workflowMode: 'p2p_send' | 'p2p_receive'; offerId: string; transferId: string; totalBytes?: number }) => void)
+  | ((input: {
+      workflowMode: 'p2p_send' | 'p2p_receive'
+      offerId: string
+      transferId: string
+      totalBytes?: number
+    }) => void)
   | null = null
 let transferOfferFailedListener:
-  | ((input: { workflowMode: 'p2p_send' | 'p2p_receive'; offerId: string; transferId?: string; reason: string }) => void)
+  | ((input: {
+      workflowMode: 'p2p_send' | 'p2p_receive'
+      offerId: string
+      transferId?: string
+      reason: string
+    }) => void)
   | null = null
 let activeOutboundOfferId: string | null = null
 let notifyThrottleTimer: NodeJS.Timeout | null = null
@@ -151,7 +162,6 @@ const outboundTransfers = new Map<
     offerId: string
     fileId: string
     fileName: string
-    transferFileId: string
     sourcePath: string
     totalBytes: number
     sentBytes: number
@@ -181,26 +191,40 @@ async function readFileChunkFromHandle(fileHandle: Awaited<ReturnType<typeof fs.
   return chunkBuffer.subarray(0, readResult.bytesRead)
 }
 
+async function waitForDrain(socket: net.Socket) {
+  await new Promise<void>((resolve, reject) => {
+    const onDrain = () => {
+      socket.off('error', onError)
+      resolve()
+    }
+
+    const onError = (error: Error) => {
+      socket.off('drain', onDrain)
+      reject(error)
+    }
+
+    socket.once('drain', onDrain)
+    socket.once('error', onError)
+  })
+}
+
+async function writeWithBackpressure(socket: net.Socket, payload: string | Buffer) {
+  if (socket.writableLength > SOCKET_HIGH_WATERMARK_BYTES) {
+    await waitForDrain(socket)
+  }
+
+  if (!socket.write(payload)) {
+    await waitForDrain(socket)
+  }
+}
+
 async function writeMessage(socket: net.Socket, message: SessionMessage) {
   const payload = `${JSON.stringify(message)}\n`
   if (Buffer.byteLength(payload, 'utf8') > MAX_MESSAGE_BYTES) {
     throw new Error('Protocol message exceeds max size')
   }
 
-  if (socket.writableLength > SOCKET_HIGH_WATERMARK_BYTES) {
-    await new Promise<void>((resolve, reject) => {
-      socket.once('drain', () => resolve())
-      socket.once('error', reject)
-    })
-  }
-
-  const isWritten = socket.write(payload)
-  if (!isWritten) {
-    await new Promise<void>((resolve, reject) => {
-      socket.once('drain', () => resolve())
-      socket.once('error', reject)
-    })
-  }
+  await writeWithBackpressure(socket, payload)
 }
 
 async function writeBinaryChunk(socket: net.Socket, transferId: string, chunkIndex: number, chunk: Buffer) {
@@ -211,26 +235,10 @@ async function writeBinaryChunk(socket: net.Socket, transferId: string, chunkInd
     byteLength: chunk.length
   })
 
-  if (socket.writableLength > SOCKET_HIGH_WATERMARK_BYTES) {
-    await new Promise<void>((resolve, reject) => {
-      socket.once('drain', () => resolve())
-      socket.once('error', reject)
-    })
-  }
-
-  const isWritten = socket.write(chunk)
-  if (!isWritten) {
-    await new Promise<void>((resolve, reject) => {
-      socket.once('drain', () => resolve())
-      socket.once('error', reject)
-    })
-  }
+  await writeWithBackpressure(socket, chunk)
 }
 
-async function closeFileHandleQuietly(
-  fileHandle: InboundTransferState['fileHandle'],
-  context: string
-) {
+async function closeFileHandleQuietly(fileHandle: InboundTransferState['fileHandle'], context: string) {
   await fileHandle?.close().catch((error) => {
     devLogger.debug(`[transferSession] ${context}`, error)
   })
@@ -246,54 +254,24 @@ async function ensureFinalizedFileReadable(filePath: string) {
   }
 }
 
-function notifyTransferChunkMetrics(offerId: string, byteLength: number) {
-  if (!transferChunkMetricsListener) {
+function invokeListenerQuietly<TInput>(listener: ((input: TInput) => void) | null, input: TInput, context: string) {
+  if (!listener) {
     return
   }
 
+  try {
+    listener(input)
+  } catch (error) {
+    devLogger.debug(`[transferSession] ${context}`, error)
+  }
+}
+
+function notifyTransferChunkMetrics(offerId: string, byteLength: number) {
   if (!Number.isFinite(byteLength) || byteLength <= 0) {
     return
   }
 
-  try {
-    transferChunkMetricsListener({ offerId, byteLength })
-  } catch (error) {
-    devLogger.debug('[transferSession] Transfer chunk metrics listener failed', error)
-  }
-}
-
-function notifyTransferOfferCompleted(input: {
-  workflowMode: 'p2p_send' | 'p2p_receive'
-  offerId: string
-  transferId: string
-  totalBytes?: number
-}) {
-  if (!transferOfferCompletedListener) {
-    return
-  }
-
-  try {
-    transferOfferCompletedListener(input)
-  } catch (error) {
-    devLogger.debug('[transferSession] Transfer completion listener failed', error)
-  }
-}
-
-function notifyTransferOfferFailed(input: {
-  workflowMode: 'p2p_send' | 'p2p_receive'
-  offerId: string
-  transferId?: string
-  reason: string
-}) {
-  if (!transferOfferFailedListener) {
-    return
-  }
-
-  try {
-    transferOfferFailedListener(input)
-  } catch (error) {
-    devLogger.debug('[transferSession] Transfer failure listener failed', error)
-  }
+  invokeListenerQuietly(transferChunkMetricsListener, { offerId, byteLength }, 'Transfer chunk metrics listener failed')
 }
 
 function getOfferTerminalKey(workflowMode: 'p2p_send' | 'p2p_receive', offerId: string) {
@@ -366,87 +344,54 @@ function maybeNotifyOfferFailed(input: {
     reason: input.reason,
     at: Date.now()
   }
-  notifyTransferOfferFailed(input)
+  invokeListenerQuietly(transferOfferFailedListener, input, 'Transfer failure listener failed')
   pruneOfferTransferState(input.workflowMode, input.offerId)
 }
 
-function maybeNotifyReceiveOfferCompleted(offerId: string, transferId: string) {
-  if (hasOfferTerminal('p2p_receive', offerId)) {
+// An offer is complete once every file it declared has been transferred; the
+// expected count comes from the inbound manifest or the outbound file list.
+function maybeNotifyOfferCompleted(workflowMode: 'p2p_send' | 'p2p_receive', offerId: string, transferId: string) {
+  if (hasOfferTerminal(workflowMode, offerId)) {
     return
   }
 
-  const manifest = inboundStudyManifests.get(offerId)
-  const expectedFileCount = manifest?.payload.instanceCount
+  const expectedFileCount =
+    workflowMode === 'p2p_receive'
+      ? inboundStudyManifests.get(offerId)?.payload.instanceCount
+      : outboundOfferFiles.get(offerId)?.length
+
   if (typeof expectedFileCount !== 'number' || expectedFileCount <= 0) {
     return
   }
 
-  const transfersForOffer = [...inboundFileTransfers.values()].filter((item) => item.offerId === offerId)
+  const trackedTransfers: Array<{ offerId: string; status: string; totalBytes: number }> =
+    workflowMode === 'p2p_receive' ? [...inboundFileTransfers.values()] : [...outboundTransfers.values()]
+  const transfersForOffer = trackedTransfers.filter((item) => item.offerId === offerId)
+
   if (transfersForOffer.length < expectedFileCount) {
     return
   }
 
-  const allComplete = transfersForOffer.every((item) => item.status === 'complete')
-  if (!allComplete) {
+  if (!transfersForOffer.every((item) => item.status === 'complete')) {
     return
   }
 
   const totalBytes = transfersForOffer.reduce((total, transfer) => total + transfer.totalBytes, 0)
-  markOfferTerminal('p2p_receive', offerId)
-  lastEvent = `offer completed (p2p_receive:${offerId})`
+  markOfferTerminal(workflowMode, offerId)
+  lastEvent = `offer completed (${workflowMode}:${offerId})`
   lastTerminalOffer = {
-    workflowMode: 'p2p_receive',
+    workflowMode,
     offerId,
     status: 'completed',
     transferId,
     at: Date.now()
   }
-  notifyTransferOfferCompleted({
-    workflowMode: 'p2p_receive',
-    offerId,
-    transferId,
-    totalBytes
-  })
-  pruneOfferTransferState('p2p_receive', offerId)
-}
-
-function maybeNotifySendOfferCompleted(offerId: string, transferId: string) {
-  if (hasOfferTerminal('p2p_send', offerId)) {
-    return
-  }
-
-  const expectedFiles = outboundOfferFiles.get(offerId)
-  if (!expectedFiles || expectedFiles.length === 0) {
-    return
-  }
-
-  const transfersForOffer = [...outboundTransfers.values()].filter((item) => item.offerId === offerId)
-  if (transfersForOffer.length < expectedFiles.length) {
-    return
-  }
-
-  const allComplete = transfersForOffer.every((item) => item.status === 'complete')
-  if (!allComplete) {
-    return
-  }
-
-  const totalBytes = transfersForOffer.reduce((total, transfer) => total + transfer.totalBytes, 0)
-  markOfferTerminal('p2p_send', offerId)
-  lastEvent = `offer completed (p2p_send:${offerId})`
-  lastTerminalOffer = {
-    workflowMode: 'p2p_send',
-    offerId,
-    status: 'completed',
-    transferId,
-    at: Date.now()
-  }
-  notifyTransferOfferCompleted({
-    workflowMode: 'p2p_send',
-    offerId,
-    transferId,
-    totalBytes
-  })
-  pruneOfferTransferState('p2p_send', offerId)
+  invokeListenerQuietly(
+    transferOfferCompletedListener,
+    { workflowMode, offerId, transferId, totalBytes },
+    'Transfer completion listener failed'
+  )
+  pruneOfferTransferState(workflowMode, offerId)
 }
 
 function sanitizeFileName(fileName: string) {
@@ -708,7 +653,6 @@ async function streamOfferFiles(socket: net.Socket, offerId: string) {
         offerId,
         fileId: file.fileId,
         fileName: file.fileName,
-        transferFileId: file.transferFileId,
         sourcePath: file.sourcePath,
         totalBytes,
         sentBytes: 0,
@@ -807,7 +751,7 @@ async function streamOfferFiles(socket: net.Socket, offerId: string) {
         outboundTransfer.status = 'complete'
       }
 
-      maybeNotifySendOfferCompleted(offerId, transferId)
+      maybeNotifyOfferCompleted('p2p_send', offerId, transferId)
 
       lastEvent = `streamed file ${file.fileName}`
       notifyTransferStateChanged()
@@ -845,7 +789,6 @@ async function requestMissingChunks(socket: net.Socket, transferId: string, chun
     transferId,
     chunkIndexes
   })
-
 }
 
 async function finalizeInboundTransfer(socket: net.Socket, transferId: string) {
@@ -865,7 +808,7 @@ async function finalizeInboundTransfer(socket: net.Socket, transferId: string) {
     transfer.hashSequential = false
     transfer.rollingHash = undefined
 
-    if (transfer.retryCount >= 3) {
+    if (transfer.retryCount >= MAX_INBOUND_TRANSFER_RETRIES) {
       transfer.status = 'error'
       await closeFileHandleQuietly(transfer.fileHandle, `Failed closing inbound handle for ${transfer.fileName}`)
       transfer.fileHandle = undefined
@@ -905,7 +848,7 @@ async function finalizeInboundTransfer(socket: net.Socket, transferId: string) {
     transfer.computedSha256 = computedSha256
 
     if (transfer.expectedSha256 && transfer.expectedSha256 !== computedSha256) {
-      if (transfer.retryCount >= 3) {
+      if (transfer.retryCount >= MAX_INBOUND_TRANSFER_RETRIES) {
         transfer.status = 'error'
         lastEvent = `transfer failed (hash mismatch ${transfer.fileName})`
         maybeNotifyOfferFailed({
@@ -950,8 +893,194 @@ async function finalizeInboundTransfer(socket: net.Socket, transferId: string) {
   transfer.savedToPath = outputPath
   transfer.receivedChunkBitmap = []
   lastEvent = `file saved (${transfer.fileName})`
-  maybeNotifyReceiveOfferCompleted(transfer.offerId, transfer.transferId)
+  maybeNotifyOfferCompleted('p2p_receive', transfer.offerId, transfer.transferId)
   notifyTransferStateChanged()
+}
+
+async function handleManifestRequest(socket: net.Socket, offerId: string) {
+  const payload = outboundOfferPayloads.get(offerId)
+  if (!payload) {
+    lastEvent = `manifest request ignored (${offerId})`
+    return true
+  }
+
+  await writeMessage(socket, { type: 'manifestResponse', offerId, payload })
+  lastEvent = `manifest sent (${offerId})`
+  await streamOfferFiles(socket, offerId)
+  return true
+}
+
+async function handleFileOffer(message: Extract<SessionMessage, { type: 'fileOffer' }>) {
+  if (message.totalBytes > MAX_FILE_BYTES || message.totalChunks > MAX_TOTAL_CHUNKS) {
+    lastEvent = `file offer rejected (${message.fileName})`
+    return true
+  }
+
+  if (inboundFileTransfers.size >= MAX_INBOUND_TRACKED_TRANSFERS) {
+    lastEvent = 'file offer rejected: inbound transfer limit reached'
+    return true
+  }
+
+  const outputPath = await ensureReceivedFilePath(message.fileId, message.fileName)
+  const tempPath = `${outputPath}.${message.transferId}.part`
+
+  inboundFileTransfers.set(message.transferId, {
+    transferId: message.transferId,
+    fileId: message.fileId,
+    offerId: message.offerId,
+    fileName: message.fileName,
+    totalBytes: message.totalBytes,
+    receivedBytes: 0,
+    totalChunks: message.totalChunks,
+    receivedChunks: 0,
+    status: 'receiving',
+    expectedSha256: message.sha256,
+    retryCount: 0,
+    tempPath,
+    outputPath,
+    fileHandle: await fs.open(tempPath, 'w+'),
+    rollingHash: createHash('sha256'),
+    hashSequential: true,
+    expectedNextChunkIndex: 0,
+    receivedChunkBitmap: Array.from({ length: message.totalChunks }, () => false)
+  })
+  lastEvent = `file offer received (${message.fileName})`
+  return true
+}
+
+async function handleFileComplete(socket: net.Socket, transferId: string, sha256?: string) {
+  const transfer = inboundFileTransfers.get(transferId)
+  if (transfer && sha256) {
+    transfer.expectedSha256 = sha256
+  }
+
+  // finalizeInboundTransfer publishes its own state updates.
+  await finalizeInboundTransfer(socket, transferId).catch((error) => {
+    devLogger.debug(`[transferSession] Failed finalizing inbound transfer (${transferId})`, error)
+    const failedTransfer = inboundFileTransfers.get(transferId)
+    if (!failedTransfer) {
+      return
+    }
+
+    failedTransfer.status = 'error'
+    void closeFileHandleQuietly(
+      failedTransfer.fileHandle,
+      `Failed closing inbound handle for ${failedTransfer.fileName}`
+    )
+    failedTransfer.fileHandle = undefined
+    lastEvent = `failed finalizing ${failedTransfer.fileName}`
+    maybeNotifyOfferFailed({
+      workflowMode: 'p2p_receive',
+      offerId: failedTransfer.offerId,
+      transferId,
+      reason: lastEvent
+    })
+    notifyTransferStateChanged()
+  })
+
+  return false
+}
+
+async function handleChunkResendRequest(
+  socket: net.Socket,
+  message: Extract<SessionMessage, { type: 'fileChunkRequest' }>
+) {
+  if (message.chunkIndexes.length > MAX_CHUNK_RESEND_REQUEST) {
+    lastEvent = 'chunk resend request rejected: too many chunk indexes'
+    return true
+  }
+
+  const outbound = outboundTransfers.get(message.transferId)
+  if (!outbound) {
+    return false
+  }
+
+  const sourceHandle = await fs.open(outbound.sourcePath, 'r')
+  try {
+    for (const chunkIndex of message.chunkIndexes) {
+      if (chunkIndex < 0 || chunkIndex >= outbound.totalChunks) {
+        continue
+      }
+
+      const chunk = await readFileChunkFromHandle(sourceHandle, chunkIndex)
+      await writeBinaryChunk(socket, message.transferId, chunkIndex, chunk)
+      notifyTransferChunkMetrics(outbound.offerId, chunk.length)
+    }
+  } finally {
+    await sourceHandle.close()
+  }
+
+  await writeMessage(socket, {
+    type: 'fileComplete',
+    transferId: message.transferId,
+    sha256: outbound.sha256 || undefined
+  })
+  lastEvent = `resent ${message.chunkIndexes.length} chunks (${outbound.fileName})`
+  return true
+}
+
+// Applies one protocol message and reports whether the renderer should be told
+// about the resulting state; the caller owns that single notification.
+async function applySessionMessage(socket: net.Socket, message: SessionMessage): Promise<boolean> {
+  switch (message.type) {
+    case 'hello': {
+      if (message.protocol !== PROTOCOL) {
+        return false
+      }
+
+      activeRemotePeerId = message.peerId || 'unknown'
+      activeRemoteDisplayName = message.displayName || 'Unknown peer'
+      lastEvent = `hello from ${activeRemoteDisplayName}`
+      return true
+    }
+
+    case 'studyOffer': {
+      const nextOffer: StudyOfferSummary = {
+        offerId: message.payload.offerId,
+        senderPeerId: activeRemotePeerId || 'unknown',
+        senderDisplayName: activeRemoteDisplayName,
+        rootLabel: message.payload.rootLabel,
+        studyCount: message.payload.studyCount,
+        seriesCount: message.payload.seriesCount,
+        instanceCount: message.payload.instanceCount,
+        createdAt: message.payload.createdAt
+      }
+      inboundStudyOffers.set(nextOffer.offerId, nextOffer)
+      lastEvent = `study offer received (${nextOffer.studyCount} studies)`
+      return true
+    }
+
+    case 'studyAccept':
+      lastEvent = `study offer accepted (${message.offerId})`
+      return true
+
+    case 'manifestRequest':
+      return handleManifestRequest(socket, message.offerId)
+
+    case 'manifestResponse':
+      inboundStudyManifests.set(message.offerId, {
+        offerId: message.offerId,
+        senderPeerId: activeRemotePeerId || 'unknown',
+        senderDisplayName: activeRemoteDisplayName,
+        payload: message.payload,
+        receivedAt: Date.now()
+      })
+      lastEvent = `manifest received (${message.offerId})`
+      return true
+
+    case 'fileOffer':
+      return handleFileOffer(message)
+
+    case 'fileComplete':
+      return handleFileComplete(socket, message.transferId, message.sha256)
+
+    case 'fileChunkRequest':
+      return handleChunkResendRequest(socket, message)
+
+    // Binary chunks are consumed by the framing loop, never dispatched here.
+    case 'fileChunkBinary':
+      return false
+  }
 }
 
 function attachSocket(socket: net.Socket) {
@@ -969,81 +1098,83 @@ function attachSocket(socket: net.Socket) {
   let messageProcessingChain = Promise.resolve()
 
   const queueChunkWrite = (transferId: string, chunkIndex: number, buffer: Buffer) => {
-    messageProcessingChain = messageProcessingChain.then(async () => {
-      if (socket.destroyed) {
-        return
-      }
+    messageProcessingChain = messageProcessingChain
+      .then(async () => {
+        if (socket.destroyed) {
+          return
+        }
 
-      const transfer = inboundFileTransfers.get(transferId)
-      if (
-        !transfer ||
-        transfer.status === 'error' ||
-        chunkIndex < 0 ||
-        chunkIndex >= transfer.totalChunks ||
-        transfer.receivedChunkBitmap[chunkIndex]
-      ) {
-        return
-      }
+        const transfer = inboundFileTransfers.get(transferId)
+        if (
+          !transfer ||
+          transfer.status === 'error' ||
+          chunkIndex < 0 ||
+          chunkIndex >= transfer.totalChunks ||
+          transfer.receivedChunkBitmap[chunkIndex]
+        ) {
+          return
+        }
 
-      const expectedStart = chunkIndex * CHUNK_SIZE
-      if (expectedStart + buffer.length > transfer.totalBytes) {
-        transfer.status = 'error'
-        await closeFileHandleQuietly(transfer.fileHandle, `Failed closing inbound handle for ${transfer.fileName}`)
-        transfer.fileHandle = undefined
-        lastEvent = `invalid chunk boundaries (${transfer.fileName})`
-        maybeNotifyOfferFailed({
-          workflowMode: 'p2p_receive',
-          offerId: transfer.offerId,
-          transferId,
-          reason: lastEvent
-        })
+        const expectedStart = chunkIndex * CHUNK_SIZE
+        if (expectedStart + buffer.length > transfer.totalBytes) {
+          transfer.status = 'error'
+          await closeFileHandleQuietly(transfer.fileHandle, `Failed closing inbound handle for ${transfer.fileName}`)
+          transfer.fileHandle = undefined
+          lastEvent = `invalid chunk boundaries (${transfer.fileName})`
+          maybeNotifyOfferFailed({
+            workflowMode: 'p2p_receive',
+            offerId: transfer.offerId,
+            transferId,
+            reason: lastEvent
+          })
+          notifyTransferStateChanged()
+          return
+        }
+
+        if (!transfer.fileHandle) {
+          transfer.fileHandle = await fs.open(transfer.tempPath, 'r+')
+        }
+
+        await transfer.fileHandle.write(buffer, 0, buffer.length, expectedStart)
+
+        if (transfer.hashSequential && transfer.rollingHash && chunkIndex === transfer.expectedNextChunkIndex) {
+          transfer.rollingHash.update(buffer)
+          transfer.expectedNextChunkIndex += 1
+        } else {
+          transfer.hashSequential = false
+          transfer.rollingHash = undefined
+        }
+
+        transfer.receivedChunkBitmap[chunkIndex] = true
+        transfer.receivedChunks += 1
+        transfer.receivedBytes += buffer.length
+        notifyTransferChunkMetrics(transfer.offerId, buffer.length)
+        if (transfer.status === 'retrying') {
+          transfer.status = 'receiving'
+        }
+
+        lastEvent = `file chunk received (${transfer.fileName} ${transfer.receivedChunks}/${transfer.totalChunks})`
+        notifyTransferStateChangedThrottled()
+      })
+      .catch((error) => {
+        devLogger.debug(`[transferSession] Failed writing inbound chunk (${transferId})`, error)
+        const transfer = inboundFileTransfers.get(transferId)
+        if (transfer) {
+          transfer.status = 'error'
+          void closeFileHandleQuietly(transfer.fileHandle, `Failed closing inbound handle for ${transfer.fileName}`)
+          transfer.fileHandle = undefined
+          lastEvent = `failed writing chunk (${transfer.fileName})`
+          maybeNotifyOfferFailed({
+            workflowMode: 'p2p_receive',
+            offerId: transfer.offerId,
+            transferId,
+            reason: lastEvent
+          })
+        } else {
+          lastEvent = `failed writing chunk (${transferId})`
+        }
         notifyTransferStateChanged()
-        return
-      }
-
-      if (!transfer.fileHandle) {
-        transfer.fileHandle = await fs.open(transfer.tempPath, 'r+')
-      }
-
-      await transfer.fileHandle.write(buffer, 0, buffer.length, expectedStart)
-
-      if (transfer.hashSequential && transfer.rollingHash && chunkIndex === transfer.expectedNextChunkIndex) {
-        transfer.rollingHash.update(buffer)
-        transfer.expectedNextChunkIndex += 1
-      } else {
-        transfer.hashSequential = false
-        transfer.rollingHash = undefined
-      }
-
-      transfer.receivedChunkBitmap[chunkIndex] = true
-      transfer.receivedChunks += 1
-      transfer.receivedBytes += buffer.length
-      notifyTransferChunkMetrics(transfer.offerId, buffer.length)
-      if (transfer.status === 'retrying') {
-        transfer.status = 'receiving'
-      }
-
-      lastEvent = `file chunk received (${transfer.fileName} ${transfer.receivedChunks}/${transfer.totalChunks})`
-      notifyTransferStateChangedThrottled()
-    }).catch((error) => {
-      devLogger.debug(`[transferSession] Failed writing inbound chunk (${transferId})`, error)
-      const transfer = inboundFileTransfers.get(transferId)
-      if (transfer) {
-        transfer.status = 'error'
-        void closeFileHandleQuietly(transfer.fileHandle, `Failed closing inbound handle for ${transfer.fileName}`)
-        transfer.fileHandle = undefined
-        lastEvent = `failed writing chunk (${transfer.fileName})`
-        maybeNotifyOfferFailed({
-          workflowMode: 'p2p_receive',
-          offerId: transfer.offerId,
-          transferId,
-          reason: lastEvent
-        })
-      } else {
-        lastEvent = `failed writing chunk (${transferId})`
-      }
-      notifyTransferStateChanged()
-    })
+      })
   }
 
   socket.on('data', (chunk: Buffer) => {
@@ -1094,7 +1225,6 @@ function attachSocket(socket: net.Socket) {
         parsedMessage = JSON.parse(line) as SessionMessage
       } catch (error) {
         devLogger.debug('[transferSession] Failed parsing socket message', error)
-        parsedMessage = null
       }
 
       if (!parsedMessage) {
@@ -1124,179 +1254,7 @@ function attachSocket(socket: net.Socket) {
             return
           }
 
-          const message = queuedMessage
-          let didMutateState = false
-
-          if (message.type === 'hello' && message.protocol === PROTOCOL) {
-            activeRemotePeerId = message.peerId || 'unknown'
-            activeRemoteDisplayName = message.displayName || 'Unknown peer'
-            lastEvent = `hello from ${activeRemoteDisplayName}`
-            didMutateState = true
-          }
-
-          if (message.type === 'studyOffer') {
-            const nextOffer: StudyOfferSummary = {
-              offerId: message.payload.offerId,
-              senderPeerId: activeRemotePeerId || 'unknown',
-              senderDisplayName: activeRemoteDisplayName,
-              rootLabel: message.payload.rootLabel,
-              studyCount: message.payload.studyCount,
-              seriesCount: message.payload.seriesCount,
-              instanceCount: message.payload.instanceCount,
-              createdAt: message.payload.createdAt
-            }
-            inboundStudyOffers.set(nextOffer.offerId, nextOffer)
-            lastEvent = `study offer received (${nextOffer.studyCount} studies)`
-            didMutateState = true
-          }
-
-          if (message.type === 'studyAccept') {
-            lastEvent = `study offer accepted (${message.offerId})`
-            didMutateState = true
-          }
-
-          if (message.type === 'manifestRequest') {
-            const payload = outboundOfferPayloads.get(message.offerId)
-            if (!payload) {
-              lastEvent = `manifest request ignored (${message.offerId})`
-              didMutateState = true
-            } else {
-              await writeMessage(socket, {
-                type: 'manifestResponse',
-                offerId: message.offerId,
-                payload
-              })
-              lastEvent = `manifest sent (${message.offerId})`
-              await streamOfferFiles(socket, message.offerId)
-              didMutateState = true
-            }
-          }
-
-          if (message.type === 'manifestResponse') {
-            inboundStudyManifests.set(message.offerId, {
-              offerId: message.offerId,
-              senderPeerId: activeRemotePeerId || 'unknown',
-              senderDisplayName: activeRemoteDisplayName,
-              payload: message.payload,
-              receivedAt: Date.now()
-            })
-            lastEvent = `manifest received (${message.offerId})`
-            didMutateState = true
-          }
-
-          if (message.type === 'fileOffer') {
-            if (message.totalBytes > MAX_FILE_BYTES || message.totalChunks > MAX_TOTAL_CHUNKS) {
-              lastEvent = `file offer rejected (${message.fileName})`
-              didMutateState = true
-              if (didMutateState) {
-                notifyTransferStateChanged()
-              }
-              return
-            }
-
-            if (inboundFileTransfers.size >= MAX_INBOUND_TRACKED_TRANSFERS) {
-              lastEvent = 'file offer rejected: inbound transfer limit reached'
-              didMutateState = true
-              if (didMutateState) {
-                notifyTransferStateChanged()
-              }
-              return
-            }
-
-            const outputPath = await ensureReceivedFilePath(message.fileId, message.fileName)
-            const tempPath = `${outputPath}.${message.transferId}.part`
-            const fileHandle = await fs.open(tempPath, 'w+')
-
-            inboundFileTransfers.set(message.transferId, {
-              transferId: message.transferId,
-              fileId: message.fileId,
-              offerId: message.offerId,
-              fileName: message.fileName,
-              totalBytes: message.totalBytes,
-              receivedBytes: 0,
-              totalChunks: message.totalChunks,
-              receivedChunks: 0,
-              status: 'receiving',
-              expectedSha256: message.sha256,
-              retryCount: 0,
-              tempPath,
-              outputPath,
-              fileHandle,
-              rollingHash: createHash('sha256'),
-              hashSequential: true,
-              expectedNextChunkIndex: 0,
-              receivedChunkBitmap: Array.from({ length: message.totalChunks }, () => false)
-            })
-            lastEvent = `file offer received (${message.fileName})`
-            didMutateState = true
-          }
-
-          if (message.type === 'fileComplete') {
-            const transfer = inboundFileTransfers.get(message.transferId)
-            if (transfer && message.sha256) {
-              transfer.expectedSha256 = message.sha256
-            }
-
-            await finalizeInboundTransfer(socket, message.transferId).catch((error) => {
-              devLogger.debug(
-                `[transferSession] Failed finalizing inbound transfer (${message.transferId})`,
-                error
-              )
-              const transfer = inboundFileTransfers.get(message.transferId)
-              if (transfer) {
-                transfer.status = 'error'
-                void closeFileHandleQuietly(transfer.fileHandle, `Failed closing inbound handle for ${transfer.fileName}`)
-                transfer.fileHandle = undefined
-                lastEvent = `failed finalizing ${transfer.fileName}`
-                maybeNotifyOfferFailed({
-                  workflowMode: 'p2p_receive',
-                  offerId: transfer.offerId,
-                  transferId: message.transferId,
-                  reason: lastEvent
-                })
-                notifyTransferStateChanged()
-              }
-            })
-          }
-
-          if (message.type === 'fileChunkRequest') {
-            if (message.chunkIndexes.length > MAX_CHUNK_RESEND_REQUEST) {
-              lastEvent = 'chunk resend request rejected: too many chunk indexes'
-              didMutateState = true
-              if (didMutateState) {
-                notifyTransferStateChanged()
-              }
-              return
-            }
-
-            const outbound = outboundTransfers.get(message.transferId)
-            if (outbound) {
-              const sourceHandle = await fs.open(outbound.sourcePath, 'r')
-              try {
-              for (const chunkIndex of message.chunkIndexes) {
-                if (chunkIndex < 0 || chunkIndex >= outbound.totalChunks) {
-                  continue
-                }
-
-                const chunk = await readFileChunkFromHandle(sourceHandle, chunkIndex)
-                await writeBinaryChunk(socket, message.transferId, chunkIndex, chunk)
-                notifyTransferChunkMetrics(outbound.offerId, chunk.length)
-              }
-              } finally {
-                await sourceHandle.close()
-              }
-
-              await writeMessage(socket, {
-                type: 'fileComplete',
-                transferId: message.transferId,
-                sha256: outbound.sha256 || undefined
-              })
-              lastEvent = `resent ${message.chunkIndexes.length} chunks (${outbound.fileName})`
-              didMutateState = true
-            }
-          }
-
-          if (didMutateState) {
+          if (await applySessionMessage(socket, queuedMessage)) {
             notifyTransferStateChanged()
           }
         } catch (error) {
@@ -1584,13 +1542,27 @@ export function setTransferChunkMetricsListener(
 }
 
 export function setTransferOfferCompletedListener(
-  listener: ((input: { workflowMode: 'p2p_send' | 'p2p_receive'; offerId: string; transferId: string; totalBytes?: number }) => void) | null
+  listener:
+    | ((input: {
+        workflowMode: 'p2p_send' | 'p2p_receive'
+        offerId: string
+        transferId: string
+        totalBytes?: number
+      }) => void)
+    | null
 ) {
   transferOfferCompletedListener = listener
 }
 
 export function setTransferOfferFailedListener(
-  listener: ((input: { workflowMode: 'p2p_send' | 'p2p_receive'; offerId: string; transferId?: string; reason: string }) => void) | null
+  listener:
+    | ((input: {
+        workflowMode: 'p2p_send' | 'p2p_receive'
+        offerId: string
+        transferId?: string
+        reason: string
+      }) => void)
+    | null
 ) {
   transferOfferFailedListener = listener
 }

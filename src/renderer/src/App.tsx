@@ -1,19 +1,23 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react'
 import { Enums, RenderingEngine, type Types } from '@cornerstonejs/core'
 import dicomImageLoader from '@cornerstonejs/dicom-image-loader'
-import type { DiscoveredPeer, EvaluationEventPayload, ScanResult, SeriesMetadata } from '../../shared/types'
+import type { DiscoveredPeer, ScanResult, SeriesMetadata } from '../../shared/types'
 import { SeriesBrowser } from './components/SeriesBrowser'
 import { ViewerPanel } from './components/ViewerPanel'
 import { WorkflowStatusRail } from './components/WorkflowStatusRail'
 import { DiscoveryModal } from './components/DiscoveryModal'
-import type { AppScreen, SeriesViewMode, StudyContextByWorkflow, StudyTelemetryContext, WorkflowPhase } from './types/ui'
+import type { SeriesViewMode } from './types/ui'
+import { useStudyTelemetry } from './hooks/useStudyTelemetry'
+import { initialWorkflowState, workflowReducer } from './state/workflowReducer'
 import { initializeCornerstone } from './utils/cornerstoneInit'
 import { useSeriesThumbnails } from './hooks/useSeriesThumbnails'
 import { usePeerTransferController } from './hooks/usePeerTransferController'
 import { useViewerViewportController } from './hooks/useViewerViewportController'
 import { useLocalScanController } from './hooks/useLocalScanController'
+import { useEvaluationSession } from './hooks/useEvaluationSession'
 import { useSeriesLoadController } from './hooks/useSeriesLoadController'
 import {
+  buildOutboundTransferProgress,
   buildSelectedStudyOfferPayload,
   buildSendStudyOptions,
   buildSeriesEntries,
@@ -22,7 +26,7 @@ import {
   type SeriesEntry
 } from './utils/appSelectors'
 import { devLogger } from './utils/logger'
-import { buildProgressiveReceiveViewModel } from './utils/progressiveReceive'
+import { buildProgressiveReceiveViewModel, buildReceivedBrowserStatus } from './utils/progressiveReceive'
 import { rangeToWindowLevel } from './utils/viewerUtils'
 
 const VIEWPORT_ID = 'primary-stack-viewport'
@@ -36,24 +40,30 @@ const PROGRESSIVE_VIEWER_REFRESH_BATCH_SIZE = 2
 const UI_DEBOUNCE_MS = 300
 const SEND_COMPLETION_CLOSE_DELAY_MS = 1400
 
- type ReceiveOfferPrompt = {
-   offerId: string
-   senderDisplayName: string
-   studyCount: number
-   seriesCount: number
-   instanceCount: number
- }
+type ReceiveOfferPrompt = {
+  offerId: string
+  senderDisplayName: string
+  studyCount: number
+  seriesCount: number
+  instanceCount: number
+}
+
+const withOfferId = (offerIds: Set<string>, offerId: string) => new Set(offerIds).add(offerId)
+
+const withoutOfferId = (offerIds: Set<string>, offerId: string) => {
+  const remaining = new Set(offerIds)
+  remaining.delete(offerId)
+  return remaining
+}
 
 export function App() {
-  const [screen, setScreen] = useState<AppScreen>('pick')
+  const [workflow, dispatchWorkflow] = useReducer(workflowReducer, initialWorkflowState)
+  const { screen, phase: workflowPhase, message: workflowMessage, error, isLoading } = workflow
+
   const [seriesViewMode, setSeriesViewMode] = useState<SeriesViewMode>('local')
-  const [workflowPhase, setWorkflowPhase] = useState<WorkflowPhase>('idle')
-  const [workflowMessage, setWorkflowMessage] = useState('Ready to open a local folder')
-  const [isLoading, setIsLoading] = useState(false)
   const [isSeriesLoading, setIsSeriesLoading] = useState(false)
   const [localScanResult, setLocalScanResult] = useState<ScanResult | null>(null)
   const [receivedScanResult, setReceivedScanResult] = useState<ScanResult | null>(null)
-  const [error, setError] = useState<string | null>(null)
   const [activeSeriesUID, setActiveSeriesUID] = useState<string | null>(null)
   const [pendingSeriesToOpen, setPendingSeriesToOpen] = useState<SeriesMetadata | null>(null)
   const [seriesLoadProgress, setSeriesLoadProgress] = useState<{ loaded: number; total: number } | null>(null)
@@ -68,111 +78,51 @@ export function App() {
   const [selectedPeerId, setSelectedPeerId] = useState<string | null>(null)
   const [isReceiveModeActive, setIsReceiveModeActive] = useState(false)
   const [receiveStatusMessage, setReceiveStatusMessage] = useState('Receive mode is inactive')
-  const [seriesSelectedAt, setSeriesSelectedAt] = useState<number | null>(null)
+  const studyTelemetry = useStudyTelemetry()
+  const { selectedStudy, receivedStudy, switchToReceivedMode } = studyTelemetry
   const [confidenceFeedback, setConfidenceFeedback] = useState<'adequate' | 'inadequate' | null>(null)
   const [isConfidencePromptVisible, setIsConfidencePromptVisible] = useState(true)
-  const [metricsWarning, setMetricsWarning] = useState<string | null>(null)
-  const [currentScanWorkflowMode, setCurrentScanWorkflowMode] = useState<'local' | 'p2p_receive'>('local')
-  const [studyContexts, setStudyContexts] = useState<StudyContextByWorkflow>({
-    local: null,
-    p2p_receive: null
-  })
-  const [selectedStudyTelemetry, setSelectedStudyTelemetry] = useState<StudyTelemetryContext | null>(null)
   const [activeReceiveOfferId, setActiveReceiveOfferId] = useState<string | null>(null)
-  const [receiveOfferQueueVersion, setReceiveOfferQueueVersion] = useState(0)
+  // Offers the user has already acted on, so the prompt does not reappear.
+  const [acceptedOfferIds, setAcceptedOfferIds] = useState<Set<string>>(new Set())
+  const [acceptingOfferIds, setAcceptingOfferIds] = useState<Set<string>>(new Set())
+  const [dismissedOfferIds, setDismissedOfferIds] = useState<Set<string>>(new Set())
   const [isFinishEvaluationModalOpen, setIsFinishEvaluationModalOpen] = useState(false)
-  const [isEvaluationExporting, setIsEvaluationExporting] = useState(false)
-  const [evaluationExportFeedback, setEvaluationExportFeedback] = useState<{
-    type: 'success' | 'error'
-    message: string
-  } | null>(null)
-  const [surveyLink, setSurveyLink] = useState<string | null>(null)
-  const [hasEvaluationSessionBegun, setHasEvaluationSessionBegun] = useState(false)
-  const [finalizedStudyCount, setFinalizedStudyCount] = useState(0)
-  const [hasActiveP2PSendAccumulator, setHasActiveP2PSendAccumulator] = useState(false)
   const [sendCompletionMessage, setSendCompletionMessage] = useState<string | null>(null)
+
+  const {
+    logEvaluationEvent,
+    metricsWarning,
+    surveyLink,
+    canFinish: canFinishEvaluation,
+    isFinishBlocked: isFinishEvaluationDisabled,
+    isExporting: isEvaluationExporting,
+    exportFeedback: evaluationExportFeedback,
+    clearExportFeedback,
+    exportSession,
+    openSurvey
+  } = useEvaluationSession()
 
   const viewportElementRef = useRef<HTMLDivElement>(null)
   const renderingEngineRef = useRef<RenderingEngine | null>(null)
   const imageIdMapRef = useRef<Map<string, string>>(new Map())
-  const acceptedOfferIdsRef = useRef<Set<string>>(new Set())
-  const acceptingOfferIdsRef = useRef<Set<string>>(new Set())
-  const dismissedOfferIdsRef = useRef<Set<string>>(new Set())
   const lastHandledTerminalOfferRef = useRef<string>('')
   const studyVisibleOfferIdsRef = useRef<Set<string>>(new Set())
   const reviewReadyOfferIdsRef = useRef<Set<string>>(new Set())
-  const droppedMetricEventsRef = useRef(0)
   const progressiveViewerRefreshTimerRef = useRef<number | null>(null)
-  const evaluationReadinessRefreshTimerRef = useRef<number | null>(null)
   const sendCompletionCloseTimerRef = useRef<number | null>(null)
 
-  const bumpReceiveOfferQueueVersion = useCallback(() => {
-    setReceiveOfferQueueVersion((value) => value + 1)
-  }, [])
-
-  const refreshEvaluationExportReadiness = useCallback(() => {
-    void window.appApi
-      .getEvaluationExportReadiness()
-      .then((readiness) => {
-        setHasEvaluationSessionBegun(readiness.hasSessionBegun)
-        setFinalizedStudyCount(readiness.finalizedStudyCount)
-        setHasActiveP2PSendAccumulator(readiness.hasActiveP2PSendAccumulator)
-      })
-      .catch((error) => {
-        devLogger.debug('[App] Failed to refresh evaluation readiness', error)
-      })
-  }, [])
-
-  const queueEvaluationExportReadinessRefresh = useCallback(() => {
-    if (evaluationReadinessRefreshTimerRef.current !== null) {
-      window.clearTimeout(evaluationReadinessRefreshTimerRef.current)
-    }
-
-    evaluationReadinessRefreshTimerRef.current = window.setTimeout(() => {
-      evaluationReadinessRefreshTimerRef.current = null
-      refreshEvaluationExportReadiness()
-    }, UI_DEBOUNCE_MS)
-  }, [refreshEvaluationExportReadiness])
-
-  const logEvaluationEvent = useCallback(
-    (payload: EvaluationEventPayload) => {
-      setHasEvaluationSessionBegun(true)
-      void window.appApi.logEvaluationEvent(payload).catch((error) => {
-        devLogger.debug('[App] Failed recording evaluation event', error)
-        droppedMetricEventsRef.current += 1
-        setMetricsWarning(`Metrics logging degraded: ${droppedMetricEventsRef.current} event(s) not recorded`)
-      })
-
-      queueEvaluationExportReadinessRefresh()
-    },
-    [queueEvaluationExportReadinessRefresh]
-  )
-
-  useEffect(() => {
-    refreshEvaluationExportReadiness()
-    void window.appApi
-      .getSurveyLink()
-      .then((value) => {
-        setSurveyLink(value && value.trim().length > 0 ? value : null)
-      })
-      .catch((error) => {
-        devLogger.debug('[App] Failed to load survey link', error)
-        setSurveyLink(null)
-      })
-  }, [refreshEvaluationExportReadiness])
-  const localSourceResult = localScanResult
-
-  const localSeriesEntries = useMemo<SeriesEntry[]>(() => buildSeriesEntries(localSourceResult), [localSourceResult])
+  const localSeriesEntries = useMemo<SeriesEntry[]>(() => buildSeriesEntries(localScanResult), [localScanResult])
 
   const currentScanOfferPayload = useMemo(() => {
-    if (!localSourceResult) {
+    if (!localScanResult) {
       return null
     }
 
-    return buildStudyOfferPayload(localSourceResult.rootFolder, localSourceResult.studies)
-  }, [localSourceResult])
+    return buildStudyOfferPayload(localScanResult.rootFolder, localScanResult.studies)
+  }, [localScanResult])
 
-  const sendStudyOptions = useMemo(() => buildSendStudyOptions(localSourceResult), [localSourceResult])
+  const sendStudyOptions = useMemo(() => buildSendStudyOptions(localScanResult), [localScanResult])
 
   const {
     peerState,
@@ -192,12 +142,7 @@ export function App() {
     isDiscoveryModalOpen,
     isReceiveModeActive,
     onReceiveStudyContextCreated: (context) => {
-      setCurrentScanWorkflowMode('p2p_receive')
-      setSelectedStudyTelemetry(context)
-      setStudyContexts({
-        local: null,
-        p2p_receive: context
-      })
+      studyTelemetry.beginReceivedStudy(context)
     },
     logEvaluationEvent
   })
@@ -209,17 +154,17 @@ export function App() {
   const receivedSeriesEntries = receivedLibraryView.seriesEntries
   const displayedSeriesEntries = seriesViewMode === 'received' ? receivedSeriesEntries : localSeriesEntries
   const displayedRootFolder =
-    seriesViewMode === 'received'
-      ? receivedLibraryView.rootFolder
-      : localSourceResult?.rootFolder ?? ''
+    seriesViewMode === 'received' ? receivedLibraryView.rootFolder : (localScanResult?.rootFolder ?? '')
   const displayedScannedFileCount =
-    seriesViewMode === 'received' ? receivedLibraryView.scannedFileCount : localSourceResult?.scannedFileCount ?? 0
+    seriesViewMode === 'received' ? receivedLibraryView.scannedFileCount : (localScanResult?.scannedFileCount ?? 0)
   const displayedDicomFileCount =
-    seriesViewMode === 'received' ? receivedLibraryView.availableDicomFileCount : localSourceResult?.dicomFileCount ?? 0
-  const displayedExpectedDicomFileCount = seriesViewMode === 'received' ? receivedLibraryView.expectedDicomFileCount : undefined
-  const displayedElapsedMs = seriesViewMode === 'received' ? receivedLibraryView.elapsedMs : localSourceResult?.elapsedMs ?? 0
+    seriesViewMode === 'received' ? receivedLibraryView.availableDicomFileCount : (localScanResult?.dicomFileCount ?? 0)
+  const displayedExpectedDicomFileCount =
+    seriesViewMode === 'received' ? receivedLibraryView.expectedDicomFileCount : undefined
+  const displayedElapsedMs =
+    seriesViewMode === 'received' ? receivedLibraryView.elapsedMs : (localScanResult?.elapsedMs ?? 0)
   const displayedStudyCount =
-    seriesViewMode === 'received' ? receivedLibraryView.studyCount : localSourceResult?.studies.length ?? 0
+    seriesViewMode === 'received' ? receivedLibraryView.studyCount : (localScanResult?.studies.length ?? 0)
 
   const {
     currentImageIndex,
@@ -228,10 +173,8 @@ export function App() {
     viewportAspectRatio,
     isWindowLevelDragging,
     loadedImageIdsRef,
-    setCurrentImageIndex,
-    setCurrentStackSize,
-    setCurrentVoiRange,
-    setViewportAspectRatio,
+    applyDisplayedImage,
+    resetViewport,
     setViewportIndex,
     navigateStack,
     handleViewportPointerDown,
@@ -260,8 +203,7 @@ export function App() {
     }
 
     const existingViewport = renderingEngine.getViewport(VIEWPORT_ID) as
-      | (Types.IStackViewport & { element?: HTMLDivElement })
-      | undefined
+      (Types.IStackViewport & { element?: HTMLDivElement }) | undefined
 
     if (existingViewport?.element !== targetElement) {
       if (existingViewport) {
@@ -295,10 +237,6 @@ export function App() {
         window.clearTimeout(progressiveViewerRefreshTimerRef.current)
         progressiveViewerRefreshTimerRef.current = null
       }
-      if (evaluationReadinessRefreshTimerRef.current !== null) {
-        window.clearTimeout(evaluationReadinessRefreshTimerRef.current)
-        evaluationReadinessRefreshTimerRef.current = null
-      }
       if (sendCompletionCloseTimerRef.current !== null) {
         window.clearTimeout(sendCompletionCloseTimerRef.current)
         sendCompletionCloseTimerRef.current = null
@@ -322,10 +260,10 @@ export function App() {
 
   const { seriesThumbnails, isPreparingThumbnails, preparedThumbnailsCount, totalSeriesCount, resetSeriesThumbnails } =
     useSeriesThumbnails({
-    enabled: displayedSeriesEntries.length > 0 && screen === 'series',
-    seriesEntries: displayedSeriesEntries,
-    perFileTimeoutMs: PER_FILE_TIMEOUT_MS,
-    getImageIdForFilePath
+      enabled: displayedSeriesEntries.length > 0 && screen === 'series',
+      seriesEntries: displayedSeriesEntries,
+      perFileTimeoutMs: PER_FILE_TIMEOUT_MS,
+      getImageIdForFilePath
     })
 
   const {
@@ -335,11 +273,7 @@ export function App() {
     handleOpenReceivedStudies,
     goToSeriesScreen: baseGoToSeriesScreen
   } = useLocalScanController({
-    setScreen,
-    setError,
-    setIsLoading,
-    setWorkflowPhase,
-    setWorkflowMessage,
+    dispatchWorkflow,
     setViewerStatus,
     setLastLoadMetrics,
     setConfidenceFeedback,
@@ -347,47 +281,32 @@ export function App() {
     setReceivedScanResult,
     setActiveSeriesUID,
     setPendingSeriesToOpen,
-    setCurrentImageIndex,
-    setCurrentStackSize,
-    setCurrentVoiRange,
-    setViewportAspectRatio,
+    resetViewport,
     resetSeriesThumbnails,
     imageIdMapRef,
-    loadedImageIdsRef,
     openReceivedStudies,
     logEvaluationEvent,
-    currentScanWorkflowMode,
-    studyContexts,
-    setCurrentScanWorkflowMode,
-    setStudyContexts,
-    setSelectedStudyTelemetry,
-    setSeriesSelectedAt
+    studyTelemetry
   })
 
   const { invalidateLoadSession } = useSeriesLoadController({
     screen,
+    dispatchWorkflow,
     pendingSeriesToOpen,
     setPendingSeriesToOpen,
-    setError,
-    setWorkflowPhase,
     activeSeriesUID,
     setActiveSeriesUID,
     setIsSeriesLoading,
     setSeriesLoadProgress,
     setViewerStatus,
-    setWorkflowMessage,
     setLastLoadMetrics,
     getImageIdForFilePath,
     ensureViewportReady,
     viewportId: VIEWPORT_ID,
     loadedImageIdsRef,
     currentImageIndex,
-    setCurrentImageIndex,
-    setCurrentStackSize,
-    setCurrentVoiRange,
-    setViewportAspectRatio,
-    seriesSelectedAt,
-    selectedStudyTelemetry,
+    applyDisplayedImage,
+    studyTelemetry,
     perFileTimeoutMs: PER_FILE_TIMEOUT_MS,
     setStackTimeoutMs: SET_STACK_TIMEOUT_MS,
     retrySetStackTimeoutMs: RETRY_SET_STACK_TIMEOUT_MS,
@@ -398,7 +317,7 @@ export function App() {
 
   const goToSeriesScreen = () => {
     invalidateLoadSession()
-    setSelectedStudyTelemetry(null)
+    studyTelemetry.clearSelection()
     baseGoToSeriesScreen()
   }
 
@@ -416,9 +335,9 @@ export function App() {
 
     const nextOffer = transferState?.inboundStudyOffers.find(
       (offer) =>
-        !acceptedOfferIdsRef.current.has(offer.offerId) &&
-        !acceptingOfferIdsRef.current.has(offer.offerId) &&
-        !dismissedOfferIdsRef.current.has(offer.offerId)
+        !acceptedOfferIds.has(offer.offerId) &&
+        !acceptingOfferIds.has(offer.offerId) &&
+        !dismissedOfferIds.has(offer.offerId)
     )
 
     if (!nextOffer) {
@@ -432,44 +351,16 @@ export function App() {
       seriesCount: nextOffer.seriesCount,
       instanceCount: nextOffer.instanceCount
     }
-  }, [isPeerActionBusy, isReceiveModeActive, receiveOfferQueueVersion, transferState?.inboundStudyOffers])
+  }, [
+    acceptedOfferIds,
+    acceptingOfferIds,
+    dismissedOfferIds,
+    isPeerActionBusy,
+    isReceiveModeActive,
+    transferState?.inboundStudyOffers
+  ])
 
-  const outboundTransferProgress = useMemo(() => {
-    if (!transferState || transferState.outboundFileTransfers.length === 0) {
-      return null
-    }
-
-    const activeOfferId = transferState.activeOutboundOfferId ?? transferState.outboundFileTransfers[0]?.offerId
-    if (!activeOfferId) {
-      return null
-    }
-
-    const transfersForOffer = transferState.outboundFileTransfers.filter((item) => item.offerId === activeOfferId)
-    if (transfersForOffer.length === 0) {
-      return null
-    }
-
-    const totalBytes = transfersForOffer.reduce((total, item) => total + item.totalBytes, 0)
-    const sentBytes = transfersForOffer.reduce(
-      (total, item) => total + (item.status === 'complete' ? item.totalBytes : item.sentBytes),
-      0
-    )
-    const totalFiles = transfersForOffer.length
-    const sentFiles = transfersForOffer.filter((item) => item.status === 'complete').length
-    const hasError = transfersForOffer.some((item) => item.status === 'error')
-    const percent = totalBytes > 0 ? Math.min(100, Math.round((sentBytes / totalBytes) * 100)) : 0
-    const isComplete = totalFiles > 0 && sentFiles >= totalFiles && !hasError
-
-    return {
-      sentBytes: Math.min(sentBytes, totalBytes),
-      totalBytes,
-      sentFiles,
-      totalFiles,
-      percent,
-      hasError,
-      isComplete
-    }
-  }, [transferState])
+  const outboundTransferProgress = useMemo(() => buildOutboundTransferProgress(transferState), [transferState])
 
   const activeLocalSeriesEntry =
     localSeriesEntries.find((entry) => entry.series.seriesInstanceUID === activeSeriesUID) ?? null
@@ -480,13 +371,13 @@ export function App() {
     activeReceiveOfferId
   )
 
-  const activeViewerSeries = seriesViewMode === 'received' ? activeReceivedSeriesEntry?.series ?? null : activeLocalSeriesEntry?.series ?? null
+  const activeViewerSeries =
+    seriesViewMode === 'received'
+      ? (activeReceivedSeriesEntry?.series ?? null)
+      : (activeLocalSeriesEntry?.series ?? null)
 
   const handleBackToPick = () => {
-    setError(null)
-    setScreen('pick')
-    setWorkflowPhase('idle')
-    setWorkflowMessage('Ready to open a local folder')
+    dispatchWorkflow({ type: 'returned-to-pick' })
   }
 
   const handleOpenLocalFolder = async () => {
@@ -504,16 +395,16 @@ export function App() {
       return
     }
 
-      setCurrentScanWorkflowMode('p2p_receive')
-      setWorkflowPhase('series-ready')
-      setWorkflowMessage(
-        receivedLibraryView.offers.some((offer) => offer.hasOpenableSeries)
+    studyTelemetry.switchToReceivedMode()
+    dispatchWorkflow({
+      type: 'series-ready',
+      showSeriesScreen: true,
+      message: receivedLibraryView.offers.some((offer) => offer.hasOpenableSeries)
         ? 'Received studies are visible. Review can begin before transfer completes.'
         : receivedLibraryView.offers.length > 0
           ? 'Incoming studies are visible. Review unlocks as images arrive.'
           : 'Received studies are ready. Select a series to open.'
-    )
-    setScreen('series')
+    })
   }
 
   const handleEnableReceiveMode = async () => {
@@ -523,16 +414,12 @@ export function App() {
     })
 
     setPeerError(null)
-    setStudyContexts((previous) => ({
-      ...previous,
-      p2p_receive: null
-    }))
+    studyTelemetry.clearReceivedStudy()
     studyVisibleOfferIdsRef.current.clear()
     reviewReadyOfferIdsRef.current.clear()
     lastHandledTerminalOfferRef.current = ''
-    acceptingOfferIdsRef.current.clear()
-    dismissedOfferIdsRef.current.clear()
-    bumpReceiveOfferQueueVersion()
+    setAcceptingOfferIds(new Set())
+    setDismissedOfferIds(new Set())
     setActiveReceiveOfferId(null)
     setReceiveStatusMessage('Entering receive mode…')
     try {
@@ -552,16 +439,12 @@ export function App() {
     try {
       await stopReceiveMode()
       setIsReceiveModeActive(false)
-      acceptedOfferIdsRef.current.clear()
-      acceptingOfferIdsRef.current.clear()
-      dismissedOfferIdsRef.current.clear()
+      setAcceptedOfferIds(new Set())
+      setAcceptingOfferIds(new Set())
+      setDismissedOfferIds(new Set())
       studyVisibleOfferIdsRef.current.clear()
       reviewReadyOfferIdsRef.current.clear()
-      bumpReceiveOfferQueueVersion()
-      setStudyContexts((previous) => ({
-        ...previous,
-        p2p_receive: null
-      }))
+      studyTelemetry.clearReceivedStudy()
       setActiveReceiveOfferId(null)
       setReceiveStatusMessage('Receive mode is inactive')
     } catch (error) {
@@ -577,11 +460,10 @@ export function App() {
     try {
       await window.appApi.clearTransferInbox()
       setReceivedScanResult(null)
-      acceptedOfferIdsRef.current.clear()
-      acceptingOfferIdsRef.current.clear()
+      setAcceptedOfferIds(new Set())
+      setAcceptingOfferIds(new Set())
       studyVisibleOfferIdsRef.current.clear()
       reviewReadyOfferIdsRef.current.clear()
-      bumpReceiveOfferQueueVersion()
       setReceiveStatusMessage('Received cache cleared')
     } catch (error) {
       devLogger.debug('[App] Failed to clear received cache', error)
@@ -607,7 +489,8 @@ export function App() {
     await refreshPeerState()
   }
 
-  const handleCloseSendStudy = async () => {
+  // Memoized because the terminal-offer effect depends on it.
+  const handleCloseSendStudy = useCallback(async () => {
     if (sendCompletionCloseTimerRef.current !== null) {
       window.clearTimeout(sendCompletionCloseTimerRef.current)
       sendCompletionCloseTimerRef.current = null
@@ -621,7 +504,7 @@ export function App() {
     if (!isReceiveModeActive) {
       await stopSendDiscovery()
     }
-  }
+  }, [isReceiveModeActive, stopSendDiscovery])
 
   const handleSendStudyToPeer = async (peer: DiscoveredPeer) => {
     if (!canSendCurrentStudy) {
@@ -630,7 +513,7 @@ export function App() {
 
     setPeerError(null)
 
-    const selectedOfferPayload = buildSelectedStudyOfferPayload(localSourceResult, selectedStudyInstanceUIDs)
+    const selectedOfferPayload = buildSelectedStudyOfferPayload(localScanResult, selectedStudyInstanceUIDs)
     if (!selectedOfferPayload || selectedOfferPayload.instanceCount <= 0) {
       setPeerError('Select at least one study with transferable DICOM files before sending.')
       return
@@ -659,19 +542,16 @@ export function App() {
 
     const offerId = pendingReceiveOffer.offerId
     studyVisibleOfferIdsRef.current.delete(offerId)
-    acceptingOfferIdsRef.current.add(offerId)
-    bumpReceiveOfferQueueVersion()
+    setAcceptingOfferIds((previous) => withOfferId(previous, offerId))
     setPeerError(null)
 
     try {
       await acceptIncomingOffer(offerId)
-      acceptedOfferIdsRef.current.add(offerId)
-      bumpReceiveOfferQueueVersion()
+      setAcceptedOfferIds((previous) => withOfferId(previous, offerId))
       setActiveReceiveOfferId(offerId)
       setReceiveStatusMessage('Receiving files…')
     } finally {
-      acceptingOfferIdsRef.current.delete(offerId)
-      bumpReceiveOfferQueueVersion()
+      setAcceptingOfferIds((previous) => withoutOfferId(previous, offerId))
     }
   }
 
@@ -679,7 +559,7 @@ export function App() {
     receivedLibraryView.offers.find((offer) => offer.offerId === activeReceiveOfferId) ?? null
 
   useEffect(() => {
-    if (!isReceiveModeActive || !activeReceiveOfferId || !studyContexts.p2p_receive || !activeReceiveOfferSummary) {
+    if (!isReceiveModeActive || !activeReceiveOfferId || !receivedStudy || !activeReceiveOfferSummary) {
       return
     }
 
@@ -687,7 +567,7 @@ export function App() {
       logEvaluationEvent({
         eventType: 'study_visible',
         workflowMode: 'p2p_receive',
-        studyId: studyContexts.p2p_receive.studyId,
+        studyId: receivedStudy.studyId,
         details: {
           offerId: activeReceiveOfferId,
           availableInstanceCount: activeReceiveOfferSummary.availableInstanceCount,
@@ -706,15 +586,18 @@ export function App() {
     if (!hasAlreadyAnnouncedOpenableSeries) {
       setReceiveStatusMessage('First files received. You can review while transfer continues.')
 
+      // Only pull the user forward from the pick screen; never interrupt the viewer.
       if (screen !== 'viewer') {
-        setWorkflowPhase('series-ready')
-        setWorkflowMessage('Incoming study is ready for progressive review.')
-      }
+        if (screen === 'pick') {
+          setSeriesViewMode('received')
+          switchToReceivedMode()
+        }
 
-      if (screen === 'pick') {
-        setSeriesViewMode('received')
-        setCurrentScanWorkflowMode('p2p_receive')
-        setScreen('series')
+        dispatchWorkflow({
+          type: 'series-ready',
+          message: 'Incoming study is ready for progressive review.',
+          showSeriesScreen: screen === 'pick'
+        })
       }
 
       reviewReadyOfferIdsRef.current.add(activeReceiveOfferId)
@@ -724,8 +607,9 @@ export function App() {
     activeReceiveOfferSummary,
     isReceiveModeActive,
     logEvaluationEvent,
+    receivedStudy,
     screen,
-    studyContexts
+    switchToReceivedMode
   ])
 
   useEffect(() => {
@@ -764,10 +648,12 @@ export function App() {
 
         if (screen !== 'viewer') {
           setSeriesViewMode('received')
-          setCurrentScanWorkflowMode('p2p_receive')
-          setWorkflowPhase('series-ready')
-          setWorkflowMessage('Receive complete. Received studies are ready to review.')
-          setScreen('series')
+          switchToReceivedMode()
+          dispatchWorkflow({
+            type: 'series-ready',
+            message: 'Receive complete. Received studies are ready to review.',
+            showSeriesScreen: true
+          })
         }
         setActiveReceiveOfferId(null)
       } else {
@@ -781,6 +667,7 @@ export function App() {
     handleCloseSendStudy,
     scanReceivedStudies,
     screen,
+    switchToReceivedMode,
     transferState?.lastTerminalOffer
   ])
 
@@ -849,14 +736,14 @@ export function App() {
   }, [activeReceivedSeriesEntry, isSeriesLoading, loadedImageIdsRef, pendingSeriesToOpen, screen, seriesViewMode])
 
   useEffect(() => {
-    if (!lastLoadMetrics || !selectedStudyTelemetry) {
+    if (!lastLoadMetrics || !selectedStudy) {
       return
     }
 
     logEvaluationEvent({
       eventType: 'viewer_series_loaded',
-      workflowMode: selectedStudyTelemetry.workflowMode,
-      studyId: selectedStudyTelemetry.studyId,
+      workflowMode: selectedStudy.workflowMode,
+      studyId: selectedStudy.studyId,
       elapsedMs: Math.round(lastLoadMetrics.fullStackMs),
       seriesCount: 1,
       instanceCount: lastLoadMetrics.instanceCount,
@@ -866,7 +753,7 @@ export function App() {
         instanceCount: lastLoadMetrics.instanceCount
       }
     })
-  }, [lastLoadMetrics, logEvaluationEvent, selectedStudyTelemetry])
+  }, [lastLoadMetrics, logEvaluationEvent, selectedStudy])
 
   useEffect(() => {
     if (screen !== 'viewer') {
@@ -876,14 +763,14 @@ export function App() {
 
   const submitConfidenceFeedback = (value: 'adequate' | 'inadequate') => {
     setConfidenceFeedback(value)
-    if (!selectedStudyTelemetry) {
+    if (!selectedStudy) {
       return
     }
 
     logEvaluationEvent({
       eventType: 'viewer_confidence_feedback',
-      workflowMode: selectedStudyTelemetry.workflowMode,
-      studyId: selectedStudyTelemetry.studyId,
+      workflowMode: selectedStudy.workflowMode,
+      studyId: selectedStudy.studyId,
       confidenceScore: value === 'adequate' ? 1 : 0,
       details: { value }
     })
@@ -894,7 +781,7 @@ export function App() {
       await window.appApi.openFolderInSystem(folderPath)
     } catch (error) {
       devLogger.debug(`[App] Failed opening folder in system explorer: ${folderPath}`, error)
-      setError('Could not open folder in the system file explorer.')
+      dispatchWorkflow({ type: 'error-raised', error: 'Could not open folder in the system file explorer.' })
     }
   }
 
@@ -904,58 +791,7 @@ export function App() {
     (screen === 'series' && workflowPhase === 'series-ready') ||
     workflowPhase === 'scanning'
 
-  const canFinishEvaluation = finalizedStudyCount > 0 || hasEvaluationSessionBegun
-  const isFinishEvaluationDisabled = hasActiveP2PSendAccumulator
-
-  const handleDownloadEvaluationJson = async () => {
-    setIsEvaluationExporting(true)
-    setEvaluationExportFeedback(null)
-
-    try {
-      const result = await window.appApi.exportEvaluationSession()
-      if (result.ok) {
-        setEvaluationExportFeedback({
-          type: 'success',
-          message: `Evaluation data saved to ${result.filePath}`
-        })
-      } else if (!result.canceled) {
-        setEvaluationExportFeedback({
-          type: 'error',
-          message: result.error
-        })
-      }
-    } catch (error) {
-      devLogger.debug('[App] Failed exporting evaluation session', error)
-      setEvaluationExportFeedback({
-        type: 'error',
-        message: 'Could not export evaluation data'
-      })
-    } finally {
-      setIsEvaluationExporting(false)
-      refreshEvaluationExportReadiness()
-    }
-  }
-
-  const handleOpenSurvey = async () => {
-    try {
-      await window.appApi.openSurveyLink()
-    } catch (error) {
-      devLogger.debug('[App] Failed opening survey link', error)
-      setEvaluationExportFeedback({
-        type: 'error',
-        message: 'Could not open survey link'
-      })
-    }
-  }
-
-  const receivedBrowserStatusMessage =
-    activeReceiveOfferSummary?.hasErrors
-      ? activeReceiveOfferSummary.hasOpenableSeries
-        ? 'Partial study available'
-        : 'Transfer finished with errors'
-      : activeReceiveOfferSummary && !activeReceiveOfferSummary.isComplete
-        ? 'Transfer in progress'
-        : receiveStatusMessage
+  const receivedBrowserStatusMessage = buildReceivedBrowserStatus(activeReceiveOfferSummary, receiveStatusMessage)
 
   const seriesBrowserHeaderActions =
     seriesViewMode === 'received'
@@ -1001,9 +837,7 @@ export function App() {
   return (
     <main className="page">
       <header className="app-header">
-        <div>
-          <h1>Peer-to-Peer DICOM Viewer</h1>
-        </div>
+        <h1>Peer-to-Peer DICOM Viewer</h1>
         <div className="app-header-actions">
           {canFinishEvaluation ? (
             <button
@@ -1013,7 +847,7 @@ export function App() {
                 if (isFinishEvaluationDisabled) {
                   return
                 }
-                setEvaluationExportFeedback(null)
+                clearExportFeedback()
                 setIsFinishEvaluationModalOpen(true)
               }}
             >
@@ -1051,7 +885,7 @@ export function App() {
                 className="primary-button"
                 disabled={isEvaluationExporting}
                 onClick={() => {
-                  void handleDownloadEvaluationJson()
+                  void exportSession()
                 }}
               >
                 {isEvaluationExporting ? 'Saving…' : 'Download JSON'}
@@ -1065,7 +899,7 @@ export function App() {
                 <button
                   className="secondary-button"
                   onClick={() => {
-                    void handleOpenSurvey()
+                    void openSurvey()
                   }}
                 >
                   Open Survey
@@ -1094,15 +928,23 @@ export function App() {
       ) : null}
 
       {pendingReceiveOffer ? (
-        <div className="discovery-modal-overlay" role="dialog" aria-modal="true" aria-label="Incoming study transfer request">
+        <div
+          className="discovery-modal-overlay"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Incoming study transfer request"
+        >
           <section className="discovery-modal">
             <header>
               <h3>Incoming Study Transfer</h3>
-              <p className="muted">{pendingReceiveOffer.senderDisplayName || 'Unknown sender'} wants to send studies to this device.</p>
+              <p className="muted">
+                {pendingReceiveOffer.senderDisplayName || 'Unknown sender'} wants to send studies to this device.
+              </p>
             </header>
             <section className="transfer-progress-panel" aria-live="polite">
               <p className="muted">
-                {pendingReceiveOffer.studyCount} studies · {pendingReceiveOffer.seriesCount} series · {pendingReceiveOffer.instanceCount} instances
+                {pendingReceiveOffer.studyCount} studies · {pendingReceiveOffer.seriesCount} series ·{' '}
+                {pendingReceiveOffer.instanceCount} instances
               </p>
             </section>
             <div className="discovery-modal-actions">
@@ -1110,14 +952,19 @@ export function App() {
                 className="secondary-button"
                 disabled={isPeerActionBusy}
                 onClick={() => {
-                  dismissedOfferIdsRef.current.add(pendingReceiveOffer.offerId)
-                  bumpReceiveOfferQueueVersion()
+                  setDismissedOfferIds((previous) => withOfferId(previous, pendingReceiveOffer.offerId))
                   setReceiveStatusMessage('Transfer request declined')
                 }}
               >
                 Decline
               </button>
-              <button className="primary-button" disabled={isPeerActionBusy} onClick={() => { void handleAcceptReceiveOffer() }}>
+              <button
+                className="primary-button"
+                disabled={isPeerActionBusy}
+                onClick={() => {
+                  void handleAcceptReceiveOffer()
+                }}
+              >
                 Accept
               </button>
             </div>

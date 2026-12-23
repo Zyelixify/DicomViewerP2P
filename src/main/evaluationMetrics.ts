@@ -193,7 +193,9 @@ function applyAvailabilityDetails(accumulator: StudyMetricsAccumulator, payload:
     typeof expectedInstanceCount === 'number' &&
     expectedInstanceCount > 0
   ) {
-    accumulator.firstReviewAvailabilityPercent = roundToTwoDecimalPlaces((availableInstanceCount / expectedInstanceCount) * 100)
+    accumulator.firstReviewAvailabilityPercent = roundToTwoDecimalPlaces(
+      (availableInstanceCount / expectedInstanceCount) * 100
+    )
   }
 }
 
@@ -275,7 +277,8 @@ function updateStudyMetricsAccumulator(payload: EvaluationEventPayload, eventTim
       accumulator.timestamps.firstImageRenderedAtMs < accumulator.timestamps.transferCompletedAtMs
     ) {
       accumulator.reviewStartedBeforeTransferComplete = true
-      accumulator.waitAfterFirstReviewMs = accumulator.timestamps.transferCompletedAtMs - accumulator.timestamps.firstImageRenderedAtMs
+      accumulator.waitAfterFirstReviewMs =
+        accumulator.timestamps.transferCompletedAtMs - accumulator.timestamps.firstImageRenderedAtMs
     }
 
     if (accumulator.workflowMode === 'p2p_receive' && typeof accumulator.totalStudyInstanceCount === 'number') {
@@ -319,6 +322,80 @@ function shouldFinalizeStudy(accumulator: StudyMetricsAccumulator) {
   return false
 }
 
+function computeCompletenessPercent(input: {
+  workflowMode: WorkflowMode
+  totalStudyInstanceCount?: number
+  receivedInstanceCount?: number
+  transferCompletedAtMs?: number
+  transferFailedAtMs?: number
+}) {
+  if (input.workflowMode === 'p2p_receive') {
+    const { totalStudyInstanceCount, receivedInstanceCount } = input
+    if (
+      typeof totalStudyInstanceCount === 'number' &&
+      totalStudyInstanceCount > 0 &&
+      typeof receivedInstanceCount === 'number'
+    ) {
+      return roundToTwoDecimalPlaces((receivedInstanceCount / totalStudyInstanceCount) * 100)
+    }
+
+    return undefined
+  }
+
+  if (input.workflowMode === 'p2p_send') {
+    if (typeof input.transferCompletedAtMs === 'number') {
+      return 100
+    }
+
+    if (typeof input.transferFailedAtMs === 'number') {
+      return 0
+    }
+  }
+
+  return undefined
+}
+
+function computeOutcome(input: {
+  workflowMode: WorkflowMode
+  firstImageRenderedAtMs?: number
+  transferCompletedAtMs?: number
+  transferFailedAtMs?: number
+  failureType?: FailureType
+}): StudyMetricsRecord['outcome'] {
+  const wasReviewed = typeof input.firstImageRenderedAtMs === 'number'
+  const didTransferFail = typeof input.transferFailedAtMs === 'number'
+  const didTransferComplete = typeof input.transferCompletedAtMs === 'number'
+
+  // Sending never involves review on this device.
+  if (input.workflowMode === 'p2p_send') {
+    if (didTransferFail) {
+      return 'transfer_failed'
+    }
+
+    return didTransferComplete ? 'completed_not_reviewed' : undefined
+  }
+
+  // Local studies have no transfer stage, so review alone decides the outcome.
+  if (input.workflowMode === 'local') {
+    if (wasReviewed) {
+      return 'completed_reviewed'
+    }
+
+    return input.failureType ? 'failed_before_review' : undefined
+  }
+
+  if (didTransferFail) {
+    return wasReviewed ? 'partial_reviewed' : 'failed_before_review'
+  }
+
+  if (didTransferComplete) {
+    return wasReviewed ? 'completed_reviewed' : 'completed_not_reviewed'
+  }
+
+  // Still receiving: reviewed so far means the reviewer worked from a partial study.
+  return wasReviewed ? 'partial_reviewed' : undefined
+}
+
 function buildStudyMetricsRecord(accumulator: StudyMetricsAccumulator): StudyMetricsRecord {
   const transferStartedAtMs = accumulator.timestamps.transferStartedAtMs
   const studyVisibleAtMs = accumulator.timestamps.studyVisibleAtMs
@@ -344,17 +421,13 @@ function buildStudyMetricsRecord(accumulator: StudyMetricsAccumulator): StudyMet
     receivedInstanceCount = totalStudyInstanceCount
   }
 
-  const completenessPercent =
-    accumulator.workflowMode === 'p2p_receive' &&
-    typeof totalStudyInstanceCount === 'number' &&
-    totalStudyInstanceCount > 0 &&
-    typeof receivedInstanceCount === 'number'
-      ? roundToTwoDecimalPlaces((receivedInstanceCount / totalStudyInstanceCount) * 100)
-      : accumulator.workflowMode === 'p2p_send' && typeof transferCompletedAtMs === 'number'
-        ? 100
-        : accumulator.workflowMode === 'p2p_send' && typeof transferFailedAtMs === 'number'
-          ? 0
-          : undefined
+  const completenessPercent = computeCompletenessPercent({
+    workflowMode: accumulator.workflowMode,
+    totalStudyInstanceCount,
+    receivedInstanceCount,
+    transferCompletedAtMs,
+    transferFailedAtMs
+  })
 
   const transportThroughputMbps =
     typeof accumulator.transferBytesTotal === 'number' &&
@@ -365,49 +438,18 @@ function buildStudyMetricsRecord(accumulator: StudyMetricsAccumulator): StudyMet
 
   const reviewStartedBeforeTransferComplete =
     accumulator.workflowMode === 'p2p_receive'
-      ? accumulator.reviewStartedBeforeTransferComplete ??
+      ? (accumulator.reviewStartedBeforeTransferComplete ??
         (typeof firstImageRenderedAtMs === 'number' &&
         typeof transferCompletedAtMs === 'number' &&
         firstImageRenderedAtMs < transferCompletedAtMs
           ? true
-          : undefined)
+          : undefined))
       : undefined
 
   const waitAfterFirstReviewMs =
     accumulator.workflowMode === 'p2p_receive'
-      ? accumulator.waitAfterFirstReviewMs ??
-        toPositiveDuration(firstImageRenderedAtMs, transferCompletedAtMs)
+      ? (accumulator.waitAfterFirstReviewMs ?? toPositiveDuration(firstImageRenderedAtMs, transferCompletedAtMs))
       : undefined
-
-  let outcome: StudyMetricsRecord['outcome']
-  if (accumulator.workflowMode === 'p2p_send') {
-    outcome =
-      typeof transferFailedAtMs === 'number'
-        ? 'transfer_failed'
-        : typeof transferCompletedAtMs === 'number'
-          ? 'completed_not_reviewed'
-          : undefined
-  } else if (accumulator.workflowMode === 'local') {
-    outcome =
-      typeof firstImageRenderedAtMs === 'number'
-        ? 'completed_reviewed'
-        : accumulator.failureType
-          ? 'failed_before_review'
-          : undefined
-  } else {
-    outcome =
-      typeof transferFailedAtMs === 'number'
-        ? typeof firstImageRenderedAtMs === 'number'
-          ? 'partial_reviewed'
-          : 'failed_before_review'
-        : typeof transferCompletedAtMs === 'number'
-          ? typeof firstImageRenderedAtMs === 'number'
-            ? 'completed_reviewed'
-            : 'completed_not_reviewed'
-          : typeof firstImageRenderedAtMs === 'number'
-            ? 'partial_reviewed'
-            : undefined
-  }
 
   const record: StudyMetricsRecord = {
     studyId: accumulator.studyId,
@@ -417,32 +459,37 @@ function buildStudyMetricsRecord(accumulator: StudyMetricsAccumulator): StudyMet
     incompleteReason: accumulator.incompleteReason,
     ttfIMs,
     transferDurationMs,
-    studyAvailableMs,
     firstReviewAvailabilityPercent: accumulator.firstReviewAvailabilityPercent,
-    reviewStartedBeforeTransferComplete,
-    waitAfterFirstReviewMs,
     transferBytesTotal: accumulator.transferBytesTotal,
     transportThroughputMbps,
     totalStudyInstanceCount,
-    receivedInstanceCount,
-    completenessPercent,
     totalBytes: accumulator.totalBytes,
     errorCount: accumulator.errorCount,
     confidenceScore: accumulator.confidenceScore,
     adequacyForTask: accumulator.adequacyForTask,
-    outcome,
+    outcome: computeOutcome({
+      workflowMode: accumulator.workflowMode,
+      firstImageRenderedAtMs,
+      transferCompletedAtMs,
+      transferFailedAtMs,
+      failureType: accumulator.failureType
+    }),
     failureType: accumulator.failureType
   }
 
+  // Local studies never transfer, so the transfer-shaped fields stay off the record.
   if (accumulator.workflowMode === 'local') {
-    delete record.studyAvailableMs
-    delete record.reviewStartedBeforeTransferComplete
-    delete record.waitAfterFirstReviewMs
-    delete record.receivedInstanceCount
-    delete record.completenessPercent
+    return record
   }
 
-  return record
+  return {
+    ...record,
+    studyAvailableMs,
+    reviewStartedBeforeTransferComplete,
+    waitAfterFirstReviewMs,
+    receivedInstanceCount,
+    completenessPercent
+  }
 }
 
 function finalizeStudy(studyId: string) {
@@ -480,9 +527,7 @@ function buildSessionSummaryFromStudies(studies: StudyMetricsRecord[]): Evaluati
   const adequacyEligibleStudies = studies.filter((study) => study.workflowMode !== 'p2p_send')
   const reviewedStudies = studies.filter(
     (study) =>
-      typeof study.ttfIMs === 'number' ||
-      study.outcome === 'completed_reviewed' ||
-      study.outcome === 'partial_reviewed'
+      typeof study.ttfIMs === 'number' || study.outcome === 'completed_reviewed' || study.outcome === 'partial_reviewed'
   )
 
   const outcomeCounts: Record<string, number> = {}
@@ -503,7 +548,9 @@ function buildSessionSummaryFromStudies(studies: StudyMetricsRecord[]): Evaluati
     sendStudyCount: sendStudies.length,
     receiveStudyCount: receiveStudies.length,
     reviewedStudyCount: reviewedStudies.length,
-    reviewStartedBeforeTransferCompleteCount: receiveStudies.filter((study) => study.reviewStartedBeforeTransferComplete).length,
+    reviewStartedBeforeTransferCompleteCount: receiveStudies.filter(
+      (study) => study.reviewStartedBeforeTransferComplete
+    ).length,
     adequacyCounts: {
       adequate: adequacyEligibleStudies.filter((study) => study.adequacyForTask === 'adequate').length,
       inadequate: adequacyEligibleStudies.filter((study) => study.adequacyForTask === 'inadequate').length,
@@ -567,6 +614,17 @@ export async function configureEvaluationMetrics(rootDirectory: string) {
   await fs.mkdir(metricsRoot, { recursive: true })
 }
 
+// The app keeps one session in memory for its whole lifetime; tests need each
+// case to start from an empty one.
+export function resetEvaluationSession() {
+  rawEvents.length = 0
+  studyMetricsAccumulators.clear()
+  completedStudies.clear()
+  offerIdToStudyId.clear()
+  sessionHasActivity = false
+  rawEventSequence = 0
+}
+
 export function recordTransferChunkBytes(input: { offerId: string; byteLength: number }) {
   if (!Number.isFinite(input.byteLength) || input.byteLength <= 0) {
     return
@@ -610,10 +668,10 @@ export function getEvaluationExportReadiness(): EvaluationExportReadiness {
   )
 
   return {
-    hasSessionBegun: sessionHasActivity || rawEvents.length > 0 || completedStudies.size > 0 || studyMetricsAccumulators.size > 0,
+    hasSessionBegun:
+      sessionHasActivity || rawEvents.length > 0 || completedStudies.size > 0 || studyMetricsAccumulators.size > 0,
     finalizedStudyCount: completedStudies.size,
-    hasActiveP2PSendAccumulator,
-    hasActiveStudyAccumulator: studyMetricsAccumulators.size > 0
+    hasActiveP2PSendAccumulator
   }
 }
 

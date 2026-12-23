@@ -23,7 +23,11 @@ function normalizeInstanceId(value: string | undefined) {
     return null
   }
 
-  const normalized = value.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '')
+  const normalized = value
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
   if (!normalized) {
     return null
   }
@@ -54,9 +58,7 @@ function hashInstanceId(value: string) {
 }
 
 function resolvePreferredTransferPort(instanceId: string | null) {
-  const explicitPort =
-    parsePort(process.env.P2P_TRANSFER_PORT) ??
-    parsePort(readArgValue('transfer-port'))
+  const explicitPort = parsePort(process.env.P2P_TRANSFER_PORT) ?? parsePort(readArgValue('transfer-port'))
 
   if (typeof explicitPort === 'number') {
     return explicitPort
@@ -69,9 +71,7 @@ function resolvePreferredTransferPort(instanceId: string | null) {
   return BASE_TRANSFER_PORT + (hashInstanceId(instanceId) % 200)
 }
 
-const instanceId =
-  normalizeInstanceId(process.env.P2P_INSTANCE_ID) ??
-  normalizeInstanceId(readArgValue('instance-id'))
+const instanceId = normalizeInstanceId(process.env.P2P_INSTANCE_ID) ?? normalizeInstanceId(readArgValue('instance-id'))
 
 export const runtimeInstanceConfig: RuntimeInstanceConfig = {
   instanceId,

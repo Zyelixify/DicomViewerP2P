@@ -20,7 +20,7 @@ export const toErrorMessage = (value: unknown, fallback: string): string => {
   return fallback
 }
 
-export const withTimeout = async <T,>(promise: Promise<T>, timeoutMs: number): Promise<T> => {
+export const withTimeout = async <T>(promise: Promise<T>, timeoutMs: number): Promise<T> => {
   let timeoutHandle: ReturnType<typeof setTimeout> | null = null
 
   try {
@@ -47,7 +47,7 @@ export const isCompressedTransferSyntax = (uid?: string) => {
   return !UNCOMPRESSED_TRANSFER_SYNTAXES.has(uid)
 }
 
-export const toNumeric = (value: number | number[] | undefined): number | null => {
+const toNumeric = (value: number | number[] | undefined): number | null => {
   if (typeof value === 'number' && Number.isFinite(value)) {
     return value
   }
@@ -130,12 +130,8 @@ export const getImageDisplayAspectRatio = async (imageId: string): Promise<numbe
       return null
     }
 
-    const columnSpacing = Number.isFinite(image.columnPixelSpacing)
-      ? Number(image.columnPixelSpacing)
-      : 1
-    const rowSpacing = Number.isFinite(image.rowPixelSpacing)
-      ? Number(image.rowPixelSpacing)
-      : 1
+    const columnSpacing = Number.isFinite(image.columnPixelSpacing) ? Number(image.columnPixelSpacing) : 1
+    const rowSpacing = Number.isFinite(image.rowPixelSpacing) ? Number(image.rowPixelSpacing) : 1
 
     const safeColumnSpacing = columnSpacing > 0 ? columnSpacing : 1
     const safeRowSpacing = rowSpacing > 0 ? rowSpacing : 1

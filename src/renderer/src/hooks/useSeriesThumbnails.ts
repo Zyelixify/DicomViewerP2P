@@ -137,7 +137,10 @@ export function useSeriesThumbnails({
         const firstInstance = entry.series.instances[0]
 
         if (firstInstance) {
-          sourceKeyBySeriesId.set(entry.series.seriesInstanceUID, `${entry.series.seriesInstanceUID}:${firstInstance.filePath}`)
+          sourceKeyBySeriesId.set(
+            entry.series.seriesInstanceUID,
+            `${entry.series.seriesInstanceUID}:${firstInstance.filePath}`
+          )
         }
       }
 
@@ -148,10 +151,7 @@ export function useSeriesThumbnails({
           return false
         }
 
-        return (
-          !seriesThumbnailsRef.current[seriesId] ||
-          thumbnailSourceKeyRef.current.get(seriesId) !== nextSourceKey
-        )
+        return !seriesThumbnailsRef.current[seriesId] || thumbnailSourceKeyRef.current.get(seriesId) !== nextSourceKey
       })
 
       setPreparedThumbnailsCount(seriesEntries.length - missingEntries.length)
@@ -164,50 +164,55 @@ export function useSeriesThumbnails({
       try {
         await initializeCornerstone()
 
-        const workers = Array.from({ length: Math.min(THUMBNAIL_CONCURRENCY, missingEntries.length) }, (_, workerIndex) =>
-          (async () => {
-            for (let index = workerIndex; index < missingEntries.length; index += THUMBNAIL_CONCURRENCY) {
-              if (cancelled) {
-                return
-              }
+        const workers = Array.from(
+          { length: Math.min(THUMBNAIL_CONCURRENCY, missingEntries.length) },
+          (_, workerIndex) =>
+            (async () => {
+              for (let index = workerIndex; index < missingEntries.length; index += THUMBNAIL_CONCURRENCY) {
+                if (cancelled) {
+                  return
+                }
 
-              const entry = missingEntries[index]
-              const firstInstance = entry.series.instances[0]
+                const entry = missingEntries[index]
+                const firstInstance = entry.series.instances[0]
 
-              if (!firstInstance) {
-                continue
-              }
+                if (!firstInstance) {
+                  continue
+                }
 
-              try {
-                const imageId = await withTimeout(getImageIdForFilePath(firstInstance.filePath), perFileTimeoutMs)
-                const image = await withTimeout(imageLoader.loadAndCacheImage(imageId), perFileTimeoutMs)
-                const thumb = createThumbnailDataUrl(image)
-                if (thumb && !cancelled) {
-                  const seriesId = entry.series.seriesInstanceUID
-                  const sourceKey = sourceKeyBySeriesId.get(seriesId)
-                  if (!sourceKey) {
-                    continue
-                  }
-
-                  thumbnailSourceKeyRef.current.set(seriesId, sourceKey)
-                  setSeriesThumbnails((previous) => {
-                    const nextEntries = [...Object.entries(previous).filter(([key]) => key !== seriesId), [seriesId, thumb]]
-                    if (nextEntries.length > MAX_THUMBNAIL_CACHE_ENTRIES) {
-                      nextEntries.splice(0, nextEntries.length - MAX_THUMBNAIL_CACHE_ENTRIES)
+                try {
+                  const imageId = await withTimeout(getImageIdForFilePath(firstInstance.filePath), perFileTimeoutMs)
+                  const image = await withTimeout(imageLoader.loadAndCacheImage(imageId), perFileTimeoutMs)
+                  const thumb = createThumbnailDataUrl(image)
+                  if (thumb && !cancelled) {
+                    const seriesId = entry.series.seriesInstanceUID
+                    const sourceKey = sourceKeyBySeriesId.get(seriesId)
+                    if (!sourceKey) {
+                      continue
                     }
 
-                    return Object.fromEntries(nextEntries)
-                  })
-                  setPreparedThumbnailsCount((previous) => previous + 1)
+                    thumbnailSourceKeyRef.current.set(seriesId, sourceKey)
+                    setSeriesThumbnails((previous) => {
+                      const nextEntries = [
+                        ...Object.entries(previous).filter(([key]) => key !== seriesId),
+                        [seriesId, thumb]
+                      ]
+                      if (nextEntries.length > MAX_THUMBNAIL_CACHE_ENTRIES) {
+                        nextEntries.splice(0, nextEntries.length - MAX_THUMBNAIL_CACHE_ENTRIES)
+                      }
+
+                      return Object.fromEntries(nextEntries)
+                    })
+                    setPreparedThumbnailsCount((previous) => previous + 1)
+                  }
+                } catch (error) {
+                  devLogger.debug(
+                    `[useSeriesThumbnails] Failed preparing thumbnail for ${entry.series.seriesInstanceUID}`,
+                    error
+                  )
                 }
-              } catch (error) {
-                devLogger.debug(
-                  `[useSeriesThumbnails] Failed preparing thumbnail for ${entry.series.seriesInstanceUID}`,
-                  error
-                )
               }
-            }
-          })()
+            })()
         )
 
         await Promise.all(workers)

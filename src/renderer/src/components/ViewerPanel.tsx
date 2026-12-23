@@ -1,6 +1,9 @@
 import { useEffect, useRef, useState } from 'react'
 import type React from 'react'
 import type { SeriesMetadata } from '../../../shared/types'
+import { RECEIVE_PROGRESS_LABEL } from '../utils/progressiveReceive'
+
+const FEEDBACK_TOAST_DURATION_MS = 2000
 
 type ViewerPanelProps = {
   viewerStatus: string
@@ -61,18 +64,10 @@ export function ViewerPanel({
   const [feedbackToast, setFeedbackToast] = useState<string | null>(null)
   const feedbackToastTimeoutRef = useRef<number | null>(null)
   const viewportFrameRef = useRef<HTMLDivElement>(null)
-  const receiveProgressLabel =
-    activeSeries?.receiveProgressStatus === 'complete'
-      ? 'Complete'
-      : activeSeries?.receiveProgressStatus === 'partial'
-        ? 'Partial'
-        : activeSeries?.receiveProgressStatus === 'failed'
-          ? 'Failed'
-          : activeSeries?.receiveProgressStatus === 'receiving'
-            ? 'Receiving'
-            : null
+  const receiveProgressLabel = activeSeries?.receiveProgressStatus
+    ? RECEIVE_PROGRESS_LABEL[activeSeries.receiveProgressStatus]
+    : null
   const hasBlockingSeriesLoad = isSeriesLoading && (currentStackSize === 0 || seriesLoadProgress !== null)
-  const shouldShowLoadingChip = hasBlockingSeriesLoad
 
   const showFeedbackToast = (value: 'adequate' | 'inadequate') => {
     if (feedbackToastTimeoutRef.current) {
@@ -83,7 +78,7 @@ export function ViewerPanel({
     feedbackToastTimeoutRef.current = window.setTimeout(() => {
       setFeedbackToast(null)
       feedbackToastTimeoutRef.current = null
-    }, 2000)
+    }, FEEDBACK_TOAST_DURATION_MS)
   }
 
   useEffect(() => {
@@ -127,11 +122,19 @@ export function ViewerPanel({
               <span>{sourceLabel}</span>
               <span>Status: {viewerStatus}</span>
               {receiveProgressLabel ? (
-                <span className={`viewer-progress-chip is-${activeSeries?.receiveProgressStatus}`}>{receiveProgressLabel}</span>
+                <span className={`viewer-progress-chip is-${activeSeries?.receiveProgressStatus}`}>
+                  {receiveProgressLabel}
+                </span>
               ) : null}
-              {wl ? <span>W/L {Math.round(wl.width)}/{Math.round(wl.center)}</span> : null}
-              {shouldShowLoadingChip ? (
-                <span>Loading… {seriesLoadProgress ? `${seriesLoadProgress.loaded}/${seriesLoadProgress.total}` : ''}</span>
+              {wl ? (
+                <span>
+                  W/L {Math.round(wl.width)}/{Math.round(wl.center)}
+                </span>
+              ) : null}
+              {hasBlockingSeriesLoad ? (
+                <span>
+                  Loading… {seriesLoadProgress ? `${seriesLoadProgress.loaded}/${seriesLoadProgress.total}` : ''}
+                </span>
               ) : null}
             </div>
           </div>
@@ -220,7 +223,9 @@ export function ViewerPanel({
             }}
           />
 
-          <p className="muted viewer-controls-hint">Drag to adjust window/level. Use the mouse wheel or controls to change slices.</p>
+          <p className="muted viewer-controls-hint">
+            Drag to adjust window/level. Use the mouse wheel or controls to change slices.
+          </p>
         </div>
       </div>
     </section>

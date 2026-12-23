@@ -24,7 +24,6 @@ type HeaderMetadata = {
 type ParseCounters = {
   missingPreamble: number
   parseRejected: number
-  accepted: number
 }
 
 function isPathWithinRoot(root: string, candidate: string): boolean {
@@ -141,8 +140,7 @@ export async function scanDicomFolder(rootFolder: string): Promise<ScanResult> {
   let dicomFileCount = 0
   const counters: ParseCounters = {
     missingPreamble: 0,
-    parseRejected: 0,
-    accepted: 0
+    parseRejected: 0
   }
 
   let cursor = 0
@@ -182,15 +180,13 @@ export async function scanDicomFolder(rootFolder: string): Promise<ScanResult> {
       }
 
       dicomFileCount += 1
-      counters.accepted += 1
 
       const existingStudy = studyMap.get(parsed.studyInstanceUID)
-      const study =
-        existingStudy ?? {
-          studyInstanceUID: parsed.studyInstanceUID,
-          patientName: parsed.patientName,
-          series: []
-        }
+      const study = existingStudy ?? {
+        studyInstanceUID: parsed.studyInstanceUID,
+        patientName: parsed.patientName,
+        series: []
+      }
 
       if (!existingStudy) {
         studyMap.set(parsed.studyInstanceUID, study)
@@ -260,8 +256,8 @@ export async function scanDicomFolder(rootFolder: string): Promise<ScanResult> {
 
   const elapsedMs = Date.now() - startedAt
   const skippedFileCount = counters.missingPreamble + counters.parseRejected
-  console.info(
-    `[DICOM_SCAN] root=${resolvedRoot} scanned=${files.length} accepted=${counters.accepted} skipped=${skippedFileCount} elapsedMs=${elapsedMs}`
+  devLogger.debug(
+    `[dicomScanner] root=${resolvedRoot} scanned=${files.length} accepted=${dicomFileCount} skipped=${skippedFileCount} elapsedMs=${elapsedMs}`
   )
 
   return {
@@ -273,7 +269,12 @@ export async function scanDicomFolder(rootFolder: string): Promise<ScanResult> {
   }
 }
 
-function buildTransferFileId(studyInstanceUID: string, seriesInstanceUID: string, sopInstanceUID: string, filePath: string) {
+function buildTransferFileId(
+  studyInstanceUID: string,
+  seriesInstanceUID: string,
+  sopInstanceUID: string,
+  filePath: string
+) {
   const key = `${studyInstanceUID}|${seriesInstanceUID}|${sopInstanceUID}|${path.resolve(filePath)}`
   return createHash('sha1').update(key).digest('hex')
 }

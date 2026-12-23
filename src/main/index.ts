@@ -27,7 +27,8 @@ import {
   sendStudyOffer,
   setTransferChunkMetricsListener,
   startTransferServer,
-  stopTransferServer
+  stopTransferServer,
+  type ResolvedOutboundTransferFileInput
 } from './transferSession'
 import type { EvaluationExportResult, StudyManifestSummary, TransferSessionState } from '../shared/types'
 import { devLogger } from './logger'
@@ -55,7 +56,7 @@ let mainWindow: BrowserWindow | null = null
 let allowedLocalDicomPaths = new Set<string>()
 let allowedReceivedDicomPaths = new Set<string>()
 let allowedTransferFiles = new Map<string, string>()
-let dicomReadCache = new Map<string, Uint8Array>()
+const dicomReadCache = new Map<string, Uint8Array>()
 const receiveOfferStudyIds = new Map<string, string>()
 const sendOfferStudyIds = new Map<string, string>()
 const authoritativeStudyIdsByCorrelation = new Map<string, string>()
@@ -68,23 +69,7 @@ const MAX_TEXT_FIELD_LENGTH = 512
 const MAX_DICOM_READ_CACHE_ENTRIES = 128
 const MAX_DICOM_READ_CACHE_FILE_SIZE_BYTES = 8 * 1024 * 1024
 
-type ResolvedOfferFileInput = {
-  fileId: string
-  fileName: string
-  sizeBytes: number
-  transferFileId: string
-  sourcePath: string
-  studyInstanceUID: string
-  seriesInstanceUID: string
-  sopInstanceUID: string
-  transferSyntaxUID?: string
-  instanceNumber?: number
-}
-
-function issueAuthoritativeStudyId(
-  workflowMode: 'local' | 'p2p_send' | 'p2p_receive',
-  correlationId?: string
-) {
+function issueAuthoritativeStudyId(workflowMode: 'local' | 'p2p_send' | 'p2p_receive', correlationId?: string) {
   const key =
     typeof correlationId === 'string' && correlationId.trim().length > 0
       ? `${workflowMode}:${correlationId.trim()}`
@@ -103,6 +88,15 @@ function issueAuthoritativeStudyId(
   }
 
   return created
+}
+
+// An offer reaches a terminal state exactly once, so reading the mapped study id
+// and releasing it happen together.
+function takeOfferStudyId(workflowMode: 'p2p_send' | 'p2p_receive', offerId: string) {
+  const offerStudyIds = workflowMode === 'p2p_receive' ? receiveOfferStudyIds : sendOfferStudyIds
+  const mappedStudyId = offerStudyIds.get(offerId)
+  offerStudyIds.delete(offerId)
+  return mappedStudyId
 }
 
 function assertString(value: unknown, fieldName: string, maxLength = MAX_TEXT_FIELD_LENGTH): string {
@@ -227,7 +221,7 @@ function validateStudySummaries(input: unknown): StudyManifestSummary[] {
   })
 }
 
-async function resolveOfferFiles(input: unknown): Promise<ResolvedOfferFileInput[]> {
+async function resolveOfferFiles(input: unknown): Promise<ResolvedOutboundTransferFileInput[]> {
   if (!Array.isArray(input)) {
     throw new Error('Invalid files payload')
   }
@@ -238,47 +232,53 @@ async function resolveOfferFiles(input: unknown): Promise<ResolvedOfferFileInput
 
   const seenTransferFileIds = new Set<string>()
 
-  return Promise.all(input.map(async (file, fileIndex) => {
-    const candidate = file as Record<string, unknown>
-    if ('sourcePath' in candidate || 'fileName' in candidate || 'sizeBytes' in candidate || 'fileId' in candidate) {
-      throw new Error('Renderer payload must not include resolved file descriptors')
-    }
+  return Promise.all(
+    input.map(async (file, fileIndex) => {
+      const candidate = file as Record<string, unknown>
+      if ('sourcePath' in candidate || 'fileName' in candidate || 'sizeBytes' in candidate || 'fileId' in candidate) {
+        throw new Error('Renderer payload must not include resolved file descriptors')
+      }
 
-    const transferFileId = assertString(candidate.transferFileId, `files[${fileIndex}].transferFileId`)
-    if (seenTransferFileIds.has(transferFileId)) {
-      throw new Error(`Duplicate transfer file id: ${transferFileId}`)
-    }
+      const transferFileId = assertString(candidate.transferFileId, `files[${fileIndex}].transferFileId`)
+      if (seenTransferFileIds.has(transferFileId)) {
+        throw new Error(`Duplicate transfer file id: ${transferFileId}`)
+      }
 
-    seenTransferFileIds.add(transferFileId)
+      seenTransferFileIds.add(transferFileId)
 
-    const sourcePath = allowedTransferFiles.get(transferFileId)
-    if (!sourcePath) {
-      throw new Error(`Unknown transfer file id: ${transferFileId}`)
-    }
+      const sourcePath = allowedTransferFiles.get(transferFileId)
+      if (!sourcePath) {
+        throw new Error(`Unknown transfer file id: ${transferFileId}`)
+      }
 
-    const fileStat = await fs.stat(sourcePath)
-    if (!fileStat.isFile()) {
-      throw new Error(`Transfer source is not a file: ${transferFileId}`)
-    }
+      const fileStat = await fs.stat(sourcePath)
+      if (!fileStat.isFile()) {
+        throw new Error(`Transfer source is not a file: ${transferFileId}`)
+      }
 
-    const fileName = path.basename(sourcePath)
+      const fileName = path.basename(sourcePath)
 
-    return {
-      fileId: transferFileId,
-      fileName,
-      sizeBytes: fileStat.size,
-      transferFileId,
-      sourcePath,
-      studyInstanceUID: assertString(candidate.studyInstanceUID, `files[${fileIndex}].studyInstanceUID`),
-      seriesInstanceUID: assertString(candidate.seriesInstanceUID, `files[${fileIndex}].seriesInstanceUID`),
-      sopInstanceUID: assertString(candidate.sopInstanceUID, `files[${fileIndex}].sopInstanceUID`),
-      transferSyntaxUID: assertOptionalString(candidate.transferSyntaxUID, `files[${fileIndex}].transferSyntaxUID`, 128),
-      instanceNumber:
-        typeof candidate.instanceNumber === 'number'
-          ? assertNonNegativeInteger(candidate.instanceNumber, `files[${fileIndex}].instanceNumber`)
-          : undefined
-    }
-  }))
+      return {
+        fileId: transferFileId,
+        fileName,
+        sizeBytes: fileStat.size,
+        transferFileId,
+        sourcePath,
+        studyInstanceUID: assertString(candidate.studyInstanceUID, `files[${fileIndex}].studyInstanceUID`),
+        seriesInstanceUID: assertString(candidate.seriesInstanceUID, `files[${fileIndex}].seriesInstanceUID`),
+        sopInstanceUID: assertString(candidate.sopInstanceUID, `files[${fileIndex}].sopInstanceUID`),
+        transferSyntaxUID: assertOptionalString(
+          candidate.transferSyntaxUID,
+          `files[${fileIndex}].transferSyntaxUID`,
+          128
+        ),
+        instanceNumber:
+          typeof candidate.instanceNumber === 'number'
+            ? assertNonNegativeInteger(candidate.instanceNumber, `files[${fileIndex}].instanceNumber`)
+            : undefined
+      }
+    })
+  )
 }
 
 async function validateStudyOfferPayload(input: unknown) {
@@ -314,10 +314,7 @@ async function validateStudyOfferPayload(input: unknown) {
 
   const allowedStudySeries = new Map<string, Set<string>>()
   for (const study of studies) {
-    allowedStudySeries.set(
-      study.studyInstanceUID,
-      new Set(study.series.map((series) => series.seriesInstanceUID))
-    )
+    allowedStudySeries.set(study.studyInstanceUID, new Set(study.series.map((series) => series.seriesInstanceUID)))
   }
 
   for (const file of files) {
@@ -430,6 +427,32 @@ function cacheDicomRead(normalizedPath: string, content: Uint8Array) {
   }
 }
 
+/**
+ * The renderer may only read files that a scan put on an allowlist, or files that
+ * have since landed in the transfer inbox. Anything else is denied. Throws rather
+ * than returning a boolean so a caller cannot forget to check.
+ */
+function assertDicomReadAllowed(normalizedPath: string) {
+  if (allowedLocalDicomPaths.has(normalizedPath) || allowedReceivedDicomPaths.has(normalizedPath)) {
+    return
+  }
+
+  // Files can arrive after the last inbox scan, so refresh from live transfer state.
+  const transferState = getTransferSessionState()
+  mergeAllowedReceivedDicomPaths(transferState)
+
+  if (allowedReceivedDicomPaths.has(normalizedPath)) {
+    return
+  }
+
+  if (isReadableReceivedInboxPath(normalizedPath, path.resolve(transferState.inboxDirectory))) {
+    allowedReceivedDicomPaths = new Set(allowedReceivedDicomPaths).add(normalizedPath)
+    return
+  }
+
+  throw new Error('Access denied for requested file path')
+}
+
 function createWindow() {
   mainWindow = new BrowserWindow({
     width: 1200,
@@ -513,23 +536,7 @@ ipcMain.handle(IPC_CHANNELS.clearTransferInbox, async () => {
 
 ipcMain.handle(IPC_CHANNELS.readDicomFile, async (_event, filePath: string) => {
   const normalizedPath = path.resolve(assertString(filePath, 'filePath', 2048))
-  const isAllowedPath =
-    allowedLocalDicomPaths.has(normalizedPath) || allowedReceivedDicomPaths.has(normalizedPath)
-
-  if (!isAllowedPath) {
-    const transferState = getTransferSessionState()
-    const normalizedInboxDirectory = path.resolve(transferState.inboxDirectory)
-    mergeAllowedReceivedDicomPaths(transferState)
-
-    const isReceivedInboxPath = isReadableReceivedInboxPath(normalizedPath, normalizedInboxDirectory)
-    if (isReceivedInboxPath) {
-      allowedReceivedDicomPaths = new Set(allowedReceivedDicomPaths).add(normalizedPath)
-    }
-
-    if (!allowedLocalDicomPaths.has(normalizedPath) && !allowedReceivedDicomPaths.has(normalizedPath)) {
-      throw new Error('Access denied for requested file path')
-    }
-  }
+  assertDicomReadAllowed(normalizedPath)
 
   const cached = dicomReadCache.get(normalizedPath)
   if (cached) {
@@ -584,37 +591,34 @@ ipcMain.handle(IPC_CHANNELS.disconnectTransferPeer, async () => {
   return disconnectTransferPeer()
 })
 
-ipcMain.handle(
-  IPC_CHANNELS.sendStudyOffer,
-  async (_event, payload: unknown) => {
-    const validatedPayload = await validateStudyOfferPayload(payload)
-    const resolvedStudyId = issueAuthoritativeStudyId('p2p_send')
+ipcMain.handle(IPC_CHANNELS.sendStudyOffer, async (_event, payload: unknown) => {
+  const validatedPayload = await validateStudyOfferPayload(payload)
+  const resolvedStudyId = issueAuthoritativeStudyId('p2p_send')
 
-    const nextState = await sendStudyOffer(validatedPayload)
+  const nextState = await sendStudyOffer(validatedPayload)
 
-    const activeOfferId = nextState.activeOutboundOfferId
-    if (activeOfferId) {
-      sendOfferStudyIds.set(activeOfferId, resolvedStudyId)
+  const activeOfferId = nextState.activeOutboundOfferId
+  if (activeOfferId) {
+    sendOfferStudyIds.set(activeOfferId, resolvedStudyId)
 
-      await logEvaluationEvent({
-        eventType: 'transfer_started',
-        workflowMode: 'p2p_send',
-        studyId: resolvedStudyId,
-        studyCount: validatedPayload.studyCount,
-        seriesCount: validatedPayload.seriesCount,
-        instanceCount: validatedPayload.instanceCount,
-        details: {
-          offerId: activeOfferId
-        }
-      })
-    }
-
-    return {
-      state: nextState,
-      studyId: resolvedStudyId
-    }
+    await logEvaluationEvent({
+      eventType: 'transfer_started',
+      workflowMode: 'p2p_send',
+      studyId: resolvedStudyId,
+      studyCount: validatedPayload.studyCount,
+      seriesCount: validatedPayload.seriesCount,
+      instanceCount: validatedPayload.instanceCount,
+      details: {
+        offerId: activeOfferId
+      }
+    })
   }
-)
+
+  return {
+    state: nextState,
+    studyId: resolvedStudyId
+  }
+})
 
 ipcMain.handle(IPC_CHANNELS.acceptStudyOffer, async (_event, offerId: string) => {
   const resolvedOfferId = assertString(offerId, 'offerId', 128)
@@ -683,7 +687,7 @@ ipcMain.handle(IPC_CHANNELS.openSurveyLink, async () => {
     }
   } catch (error) {
     devLogger.debug('[main] Invalid survey link configuration', error)
-    throw new Error('Invalid survey link')
+    throw new Error('Invalid survey link', { cause: error })
   }
 
   await shell.openExternal(surveyLink)
@@ -781,10 +785,7 @@ app.whenReady().then(() => {
     recordTransferChunkBytes(input)
   })
   setTransferOfferCompletedListener((input) => {
-    const mappedStudyId = input.workflowMode === 'p2p_receive'
-      ? receiveOfferStudyIds.get(input.offerId)
-      : sendOfferStudyIds.get(input.offerId)
-
+    const mappedStudyId = takeOfferStudyId(input.workflowMode, input.offerId)
     if (!mappedStudyId) {
       return
     }
@@ -799,18 +800,9 @@ app.whenReady().then(() => {
         totalBytes: input.totalBytes
       }
     })
-
-    if (input.workflowMode === 'p2p_receive') {
-      receiveOfferStudyIds.delete(input.offerId)
-    } else {
-      sendOfferStudyIds.delete(input.offerId)
-    }
   })
   setTransferOfferFailedListener((input) => {
-    const mappedStudyId = input.workflowMode === 'p2p_receive'
-      ? receiveOfferStudyIds.get(input.offerId)
-      : sendOfferStudyIds.get(input.offerId)
-
+    const mappedStudyId = takeOfferStudyId(input.workflowMode, input.offerId)
     if (!mappedStudyId) {
       return
     }
@@ -826,12 +818,6 @@ app.whenReady().then(() => {
         reason: input.reason
       }
     })
-
-    if (input.workflowMode === 'p2p_receive') {
-      receiveOfferStudyIds.delete(input.offerId)
-    } else {
-      sendOfferStudyIds.delete(input.offerId)
-    }
   })
   setTransferStateListener((state) => {
     mergeAllowedReceivedDicomPaths(state)

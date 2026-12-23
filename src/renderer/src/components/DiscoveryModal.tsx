@@ -170,7 +170,8 @@ export function DiscoveryModal({
                 <p className="muted">{completionMessage}</p>
                 {transferProgress ? (
                   <p className="muted">
-                    {transferProgress.sentFiles}/{transferProgress.totalFiles} files · {formatByteSize(transferProgress.totalBytes)}
+                    {transferProgress.sentFiles}/{transferProgress.totalFiles} files ·{' '}
+                    {formatByteSize(transferProgress.totalBytes)}
                   </p>
                 ) : null}
               </section>
@@ -190,8 +191,8 @@ export function DiscoveryModal({
                 </div>
                 <progress max={transferProgress.totalBytes || 1} value={transferProgress.sentBytes} />
                 <p className="muted">
-                  {transferProgress.sentFiles}/{transferProgress.totalFiles} files · {formatByteSize(transferProgress.sentBytes)}/
-                  {formatByteSize(transferProgress.totalBytes)}
+                  {transferProgress.sentFiles}/{transferProgress.totalFiles} files ·{' '}
+                  {formatByteSize(transferProgress.sentBytes)}/{formatByteSize(transferProgress.totalBytes)}
                 </p>
               </section>
             ) : null}
@@ -199,7 +200,9 @@ export function DiscoveryModal({
             {!isCompletionState ? (
               <div className="discovery-list-section">
                 {devices.length === 0 ? (
-                  <p className="muted">No receiving devices detected yet. Ask the other user to click Start Receiving.</p>
+                  <p className="muted">
+                    No receiving devices detected yet. Ask the other user to click Start Receiving.
+                  </p>
                 ) : (
                   <ul className="device-list">
                     {devices.map((device) => {

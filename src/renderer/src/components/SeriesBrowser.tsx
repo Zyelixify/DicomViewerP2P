@@ -1,5 +1,6 @@
 import { useMemo } from 'react'
 import type { SeriesMetadata } from '../../../shared/types'
+import { RECEIVE_PROGRESS_LABEL } from '../utils/progressiveReceive'
 
 type SeriesBrowserHeaderAction = {
   id: string
@@ -121,9 +122,13 @@ export function SeriesBrowser({
   }, [seriesEntries])
 
   const isProgressiveReceiveView =
-    typeof expectedDicomFileCount === 'number' && expectedDicomFileCount > 0 && expectedDicomFileCount !== dicomFileCount
+    typeof expectedDicomFileCount === 'number' &&
+    expectedDicomFileCount > 0 &&
+    expectedDicomFileCount !== dicomFileCount
 
-  const dicomCountLabel = isProgressiveReceiveView ? `${dicomFileCount}/${expectedDicomFileCount} available` : `${dicomFileCount}`
+  const dicomCountLabel = isProgressiveReceiveView
+    ? `${dicomFileCount}/${expectedDicomFileCount} available`
+    : `${dicomFileCount}`
 
   return (
     <section className="series-screen">
@@ -184,12 +189,16 @@ export function SeriesBrowser({
         </article>
         <article>
           <span>Scan time</span>
-          <strong>{elapsedMs} ms ({scannedFileCount} files checked)</strong>
+          <strong>
+            {elapsedMs} ms ({scannedFileCount} files checked)
+          </strong>
         </article>
       </section>
 
       {isPreparingThumbnails ? (
-        <p className="muted">Preparing previews… {preparedThumbnailsCount}/{totalSeriesCount}</p>
+        <p className="muted">
+          Preparing previews… {preparedThumbnailsCount}/{totalSeriesCount}
+        </p>
       ) : null}
 
       {seriesEntries.length === 0 ? (
@@ -231,16 +240,9 @@ export function SeriesBrowser({
                     const expectedInstanceCount = series.expectedInstanceCount ?? series.instances.length
                     const hasReceiveProgress = typeof series.expectedInstanceCount === 'number'
                     const isOpenable = series.instances.length > 0
-                    const progressStatusLabel =
-                      series.receiveProgressStatus === 'complete'
-                        ? 'Complete'
-                        : series.receiveProgressStatus === 'partial'
-                          ? 'Partial'
-                          : series.receiveProgressStatus === 'failed'
-                            ? 'Failed'
-                            : series.receiveProgressStatus === 'receiving'
-                              ? 'Receiving'
-                              : null
+                    const progressStatusLabel = series.receiveProgressStatus
+                      ? RECEIVE_PROGRESS_LABEL[series.receiveProgressStatus]
+                      : null
 
                     return (
                       <tr key={series.seriesInstanceUID} className={isActive ? 'series-table-row-active' : ''}>
@@ -258,22 +260,20 @@ export function SeriesBrowser({
                             <strong>
                               {series.modality || 'UNK'} · {series.seriesDescription || 'No description'}
                             </strong>
-                            {hasReceiveProgress ? (
+                            {progressStatusLabel ? (
                               <div className="series-row-status">
-                                {progressStatusLabel ? (
-                                  <span
-                                    className={`series-progress-badge ${
-                                      series.receiveProgressStatus ? `is-${series.receiveProgressStatus}` : ''
-                                    }`}
-                                  >
-                                    {progressStatusLabel}
-                                  </span>
-                                ) : null}
+                                <span className={`series-progress-badge is-${series.receiveProgressStatus}`}>
+                                  {progressStatusLabel}
+                                </span>
                               </div>
                             ) : null}
                           </div>
                         </td>
-                        <td>{hasReceiveProgress ? `${availableInstanceCount}/${expectedInstanceCount}` : series.instances.length}</td>
+                        <td>
+                          {hasReceiveProgress
+                            ? `${availableInstanceCount}/${expectedInstanceCount}`
+                            : series.instances.length}
+                        </td>
                         <td>
                           <button
                             className="secondary-button"
